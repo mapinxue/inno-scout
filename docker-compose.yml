@@ -1,0 +1,50 @@
+services:
+  scout:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: inno-scout:latest
+    container_name: inno-scout
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      STATE_DB_PATH: /app/data/scout_state.db
+    # 8080 仅在 Docker 内部网络可见，绝不暴露到宿主机或外部网络
+    expose:
+      - "8080"
+    volumes:
+      - ./config:/app/config:ro
+      - scout_data:/app/data
+    command: ["serve", "--config", "/app/config/targets.yaml", "--host", "0.0.0.0", "--port", "8080"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    image: inno-scout-web:latest
+    container_name: inno-scout-web
+    restart: unless-stopped
+    depends_on:
+      - scout
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SCOUT_API_URL: http://scout:8080
+    ports:
+      - "3000:3000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  scout_data:

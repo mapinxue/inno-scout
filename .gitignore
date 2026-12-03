@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.data/
+.env
+config/targets.yaml
+dist/
+build/
+*.egg-info/
+.DS_Store
+web/node_modules/
+web/.next/
+web/out/

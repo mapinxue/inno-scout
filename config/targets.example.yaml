@@ -1,0 +1,42 @@
+# 巡查目标配置示例
+# 复制为 config/targets.yaml 并替换为你的内部服务地址
+
+patrol_name: "internal-services-patrol"
+
+defaults:
+  timeout_seconds: 10
+  latency_warn_ms: 1500
+  cert_warn_days: 14
+  cooldown_minutes: 60
+
+services:
+  - name: "user-api"
+    owner: "backend-team"
+    base_url: "https://httpbin.org"
+    health:
+      enabled: true
+      path: "/status/200"
+      expected_status: [200]
+      latency_warn_ms: 2000
+    security:
+      enabled: true
+      check_tls: true
+      check_headers: true
+      # 探测不应对外/对内无鉴权暴露的敏感路径
+      sensitive_paths:
+        - "/.env"
+        - "/actuator/env"
+
+  - name: "order-service"
+    owner: "commerce-team"
+    base_url: "https://httpbin.org"
+    health:
+      enabled: true
+      path: "/delay/1"
+      expected_status: [200]
+      latency_warn_ms: 800
+    security:
+      enabled: true
+      check_tls: true
+      check_headers: true
+      sensitive_paths: []
