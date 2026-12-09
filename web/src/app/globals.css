@@ -3,9 +3,9 @@
 @tailwind utilities;
 
 :root {
-  --sentry-purple: #6c5fc7;
-  --sentry-purple-hover: #5847b5;
-  --sentry-purple-soft: #f3effb;
+  --brand-blue: #2563eb;
+  --brand-blue-hover: #1d4ed8;
+  --brand-blue-soft: #eff6ff;
   --sentry-border: #e6e4ec;
   --sentry-sidebar-bg: #fbfafc;
 }

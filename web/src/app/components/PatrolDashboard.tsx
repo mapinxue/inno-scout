@@ -90,7 +90,7 @@ function TrendSparkline({
               width="3.5"
               height={h}
               rx="0.7"
-              fill={severity === "critical" && i > 10 ? "#8a7fd8" : "#cbc6d8"}
+              fill={severity === "critical" && i > 10 ? "#60a5fa" : "#cbc6d8"}
             />
           ))}
         </svg>
@@ -538,7 +538,7 @@ export function PatrolDashboard() {
     const styles: Record<ProjectRecord["status"], string> = {
       draft: "bg-slate-100 text-slate-600",
       intake: "bg-sky-50 text-sky-700",
-      planning: "bg-[#f3effb] text-[#5847b5]",
+      planning: "bg-[#eff6ff] text-[#1d4ed8]",
       active: "bg-emerald-50 text-emerald-700",
       paused: "bg-amber-50 text-amber-700",
     };
@@ -624,7 +624,7 @@ export function PatrolDashboard() {
             <button
               type="button"
               onClick={() => setShowCreateModal(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#6c5fc7] px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-[#5847b5]"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#2563eb] px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-[#1d4ed8]"
             >
               <Plus className="h-3.5 w-3.5" />
               {isZh ? "新建项目" : "New Project"}
@@ -633,7 +633,7 @@ export function PatrolDashboard() {
 
           {projects.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[#d9d5e3] bg-[#faf9fc] px-6 py-16 text-center">
-              <div className="mb-3 grid h-11 w-11 place-items-center rounded-xl bg-[#f3effb] text-[#6c5fc7]">
+              <div className="mb-3 grid h-11 w-11 place-items-center rounded-xl bg-[#eff6ff] text-[#2563eb]">
                 <Bot className="h-6 w-6" />
               </div>
               <div className="text-sm font-bold text-[#1d1729]">
@@ -647,7 +647,7 @@ export function PatrolDashboard() {
               <button
                 type="button"
                 onClick={() => setShowCreateModal(true)}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-[#6c5fc7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5847b5]"
+                className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-[#2563eb] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 {isZh ? "新建第一个项目" : "Create First Project"}
@@ -659,12 +659,12 @@ export function PatrolDashboard() {
                 <div
                   key={p.id}
                   onClick={() => handleEnterProject(p)}
-                  className="group cursor-pointer rounded-lg border border-[#e2dfec] bg-white p-4 transition hover:border-[#b7ace8] hover:shadow-sm"
+                  className="group cursor-pointer rounded-lg border border-[#e2dfec] bg-white p-4 transition hover:border-[#93c5fd] hover:shadow-sm"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-bold text-[#1d1729] group-hover:text-[#5847b5]">
+                        <span className="truncate text-sm font-bold text-[#1d1729] group-hover:text-[#1d4ed8]">
                           {p.name}
                         </span>
                         {statusBadge(p.status)}
@@ -702,7 +702,7 @@ export function PatrolDashboard() {
                         </span>
                       )}
                     </div>
-                    <span className="inline-flex items-center gap-1 font-semibold text-[#6c5fc7]">
+                    <span className="inline-flex items-center gap-1 font-semibold text-[#2563eb]">
                       {p.status === "active" || p.status === "paused"
                         ? isZh
                           ? "进入监控"
@@ -786,10 +786,10 @@ export function PatrolDashboard() {
               </select>
             </div>
 
-            <div className="flex h-[34px] min-w-[260px] flex-1 items-center gap-1.5 rounded-md border border-[#d9d5e3] bg-white px-2.5 focus-within:border-[#6c5fc7]">
+            <div className="flex h-[34px] min-w-[260px] flex-1 items-center gap-1.5 rounded-md border border-[#d9d5e3] bg-white px-2.5 focus-within:border-[#2563eb]">
               <Search className="h-3.5 w-3.5 shrink-0 text-[#8b829c]" />
               {onlyUnresolved && (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[#f3effb] px-1.5 py-0.5 text-[11.5px] font-medium text-[#5847b5]">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[#eff6ff] px-1.5 py-0.5 text-[11.5px] font-medium text-[#1d4ed8]">
                   <span className="text-[#8b829c]">is</span>:unresolved
                   <button
                     type="button"
@@ -841,7 +841,7 @@ export function PatrolDashboard() {
               type="button"
               disabled={isBusy || !activeProject.plan}
               onClick={() => void handleTriggerPatrol()}
-              className="h-[34px] rounded-md bg-[#6c5fc7] px-3.5 text-[12.5px] font-semibold text-white shadow-xs transition hover:bg-[#5847b5] disabled:opacity-60"
+              className="h-[34px] rounded-md bg-[#2563eb] px-3.5 text-[12.5px] font-semibold text-white shadow-xs transition hover:bg-[#1d4ed8] disabled:opacity-60"
             >
               {isBusy ? t("filter.runningBtn") : t("filter.runPatrol")}
             </button>
@@ -854,7 +854,7 @@ export function PatrolDashboard() {
                   type="checkbox"
                   checked={filteredFindings.length > 0 && selectedIds.size === filteredFindings.length}
                   onChange={toggleSelectAll}
-                  className="h-3.5 w-3.5 rounded border-[#cfcadd] text-[#6c5fc7]"
+                  className="h-3.5 w-3.5 rounded border-[#cfcadd] text-[#2563eb]"
                 />
                 <span>{t("table.issue")}</span>
               </div>
@@ -905,7 +905,7 @@ export function PatrolDashboard() {
                       key={rowKey}
                       onClick={() => setSelectedFinding(f)}
                       className={`grid cursor-pointer grid-cols-[minmax(320px,1fr)_82px_68px_118px_60px_56px_78px_72px] items-center px-3 py-2.5 transition hover:bg-[#faf9fc] ${
-                        checked ? "bg-[#f6f3fd]" : "bg-white"
+                        checked ? "bg-[#f0f7ff]" : "bg-white"
                       }`}
                     >
                       <div className="flex min-w-0 items-start gap-2.5 pr-4">
@@ -914,7 +914,7 @@ export function PatrolDashboard() {
                           checked={checked}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleRow(rowKey)}
-                          className="mt-1 h-3.5 w-3.5 shrink-0 rounded border-[#cfcadd] text-[#6c5fc7]"
+                          className="mt-1 h-3.5 w-3.5 shrink-0 rounded border-[#cfcadd] text-[#2563eb]"
                         />
 
                         <div className="min-w-0 flex-1">
@@ -925,7 +925,7 @@ export function PatrolDashboard() {
                           </div>
 
                           <div className="mt-0.5 flex items-center gap-1.5">
-                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#6c5fc7]" />
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#2563eb]" />
                             <span className={`h-3 w-[3px] shrink-0 rounded-full ${barColor}`} />
                             <span className="truncate text-[12px] text-[#3e3446]">
                               {f.description}
@@ -999,7 +999,7 @@ export function PatrolDashboard() {
               type="button"
               disabled={isBusy || !activeProject.plan}
               onClick={() => void handleTriggerPatrol()}
-              className="h-8 rounded-md bg-[#6c5fc7] px-3 text-xs font-semibold text-white hover:bg-[#5847b5] disabled:opacity-60"
+              className="h-8 rounded-md bg-[#2563eb] px-3 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
             >
               {isBusy ? t("filter.runningBtn") : t("filter.runPatrol")}
             </button>
@@ -1012,7 +1012,7 @@ export function PatrolDashboard() {
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="text-sm font-semibold text-[#1d1729]">{svc.name}</span>
-                      <span className="rounded bg-[#f3effb] px-1.5 py-0.5 text-[11px] font-medium text-[#5847b5]">
+                      <span className="rounded bg-[#eff6ff] px-1.5 py-0.5 text-[11px] font-medium text-[#1d4ed8]">
                         {svc.owner}
                       </span>
                     </div>
@@ -1072,7 +1072,7 @@ export function PatrolDashboard() {
                   onClick={() => void handleSelectRun(r.id)}
                   className="grid w-full grid-cols-[90px_140px_100px_1fr_160px] items-center px-4 py-2.5 text-left text-xs transition hover:bg-[#faf9fc]"
                 >
-                  <div className="font-mono font-semibold text-[#5847b5]">#{r.id}</div>
+                  <div className="font-mono font-semibold text-[#1d4ed8]">#{r.id}</div>
                   <div className="truncate text-[#2b223d]">{r.patrol_name}</div>
                   <div>
                     <PriorityPill severity={r.overall_severity} />
@@ -1132,7 +1132,7 @@ export function PatrolDashboard() {
 
           <div className="rounded-md border border-[#e2dfec] bg-[#faf9fc] p-4 text-xs text-[#3e3446]">
             <div className="mb-1 flex items-center gap-1.5 font-semibold text-[#1d1729]">
-              <Sparkles className="h-3.5 w-3.5 text-[#6c5fc7]" />
+              <Sparkles className="h-3.5 w-3.5 text-[#2563eb]" />
               {t("dash.aiSummaryTitle")}
             </div>
             <p>{report?.executive_summary || t("dash.noSummary")}</p>
@@ -1175,7 +1175,7 @@ export function PatrolDashboard() {
                 value={newProjName}
                 onChange={(e) => setNewProjName(e.target.value)}
                 placeholder={isZh ? "例如：核心交易链路运维巡查" : "e.g. Core API Ops Patrol"}
-                className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
               />
             </div>
 
@@ -1192,7 +1192,7 @@ export function PatrolDashboard() {
                     ? "例如：全天候监控内部 API 可用性、延迟和 TLS 证书有效期，异常时发飞书告警。"
                     : "e.g. Monitor internal API health, latency, and TLS certs 24/7 with Feishu alerts."
                 }
-                className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
               />
             </div>
 
@@ -1207,7 +1207,7 @@ export function PatrolDashboard() {
               <button
                 type="submit"
                 disabled={creatingProject}
-                className="rounded-md bg-[#6c5fc7] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#5847b5] disabled:opacity-60"
+                className="rounded-md bg-[#2563eb] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
               >
                 {creatingProject
                   ? isZh
@@ -1261,11 +1261,11 @@ export function PatrolDashboard() {
                 </p>
               </div>
               <div>
-                <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold uppercase text-[#5847b5]">
+                <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold uppercase text-[#1d4ed8]">
                   <Sparkles className="h-3.5 w-3.5" />
                   {t("drawer.recommendation")}
                 </div>
-                <p className="rounded-md border border-[#d8d0f2] bg-[#f3effb] p-3 text-[#2b223d]">
+                <p className="rounded-md border border-[#bfdbfe] bg-[#eff6ff] p-3 text-[#2b223d]">
                   {selectedFinding.recommendation}
                 </p>
               </div>
@@ -1300,7 +1300,7 @@ export function PatrolDashboard() {
           >
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-bold text-[#1d1729]">
-                <Sparkles className="h-4 w-4 text-[#6c5fc7]" />
+                <Sparkles className="h-4 w-4 text-[#2563eb]" />
                 {t("aiModal.title")}
               </div>
               <button
@@ -1311,7 +1311,7 @@ export function PatrolDashboard() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <p className="rounded-lg border border-[#d8d0f2] bg-[#f3effb] p-3.5 text-xs leading-relaxed text-[#2b223d]">
+            <p className="rounded-lg border border-[#bfdbfe] bg-[#eff6ff] p-3.5 text-xs leading-relaxed text-[#2b223d]">
               {report?.executive_summary || activeProject?.plan?.summary || t("aiModal.empty")}
             </p>
             <div className="mt-3 space-y-1.5 text-[11.5px] text-[#6e6580]">
@@ -1380,7 +1380,7 @@ export function PatrolDashboard() {
               <button
                 type="button"
                 onClick={() => setShowAccountModal(false)}
-                className="rounded-md bg-[#6c5fc7] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#5847b5]"
+                className="rounded-md bg-[#2563eb] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1d4ed8]"
               >
                 {t("common.close")}
               </button>

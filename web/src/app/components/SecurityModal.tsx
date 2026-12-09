@@ -151,7 +151,7 @@ export function SecurityModal({
                   setRecoveryCodes(null);
                   onClose();
                 }}
-                className="rounded-md bg-[#6c5fc7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5847b5]"
+                className="rounded-md bg-[#2563eb] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8]"
               >
                 {t("sec.saved")}
               </button>
@@ -168,7 +168,7 @@ export function SecurityModal({
                   type="button"
                   disabled={loading}
                   onClick={() => void handleStartSetup()}
-                  className="flex w-full items-center justify-center gap-2 rounded-md bg-[#6c5fc7] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#5847b5] disabled:opacity-60"
+                  className="flex w-full items-center justify-center gap-2 rounded-md bg-[#2563eb] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
                 >
                   <ShieldCheck className="h-4 w-4" />
                   {loading ? t("sec.generating") : t("sec.startBind")}
@@ -199,7 +199,7 @@ export function SecurityModal({
                     value={verifyCode}
                     onChange={(e) => setVerifyCode(e.target.value)}
                     placeholder={t("sec.enterCodePlaceholder")}
-                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-sm tracking-widest text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-sm tracking-widest text-[#1d1729] outline-none focus:border-[#2563eb]"
                   />
                 </div>
 
@@ -214,7 +214,7 @@ export function SecurityModal({
                   <button
                     type="submit"
                     disabled={loading}
-                    className="flex-1 rounded-md bg-[#6c5fc7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5847b5] disabled:opacity-60"
+                    className="flex-1 rounded-md bg-[#2563eb] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
                   >
                     {loading ? t("sec.verifying") : t("sec.confirmEnable")}
                   </button>
@@ -239,7 +239,7 @@ export function SecurityModal({
                 value={disablePassword}
                 onChange={(e) => setDisablePassword(e.target.value)}
                 placeholder={t("sec.currentPassword")}
-                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
               />
               <input
                 type="text"
@@ -247,7 +247,7 @@ export function SecurityModal({
                 value={disableCode}
                 onChange={(e) => setDisableCode(e.target.value)}
                 placeholder={t("sec.codeOrRecovery")}
-                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
               />
               <button
                 type="submit"

@@ -111,7 +111,7 @@ export default function LoginPage() {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="admin"
-                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-sm text-[#1d1729] outline-none transition focus:border-[#6c5fc7]"
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-sm text-[#1d1729] outline-none transition focus:border-[#2563eb]"
               />
             </div>
 
@@ -126,14 +126,14 @@ export default function LoginPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={t("login.passwordPlaceholder")}
-                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-sm text-[#1d1729] outline-none transition focus:border-[#6c5fc7]"
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-sm text-[#1d1729] outline-none transition focus:border-[#2563eb]"
               />
             </div>
 
             <button
               type="submit"
               disabled={loading}
-              className="flex w-full items-center justify-center gap-2 rounded-md bg-[#6c5fc7] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#5847b5] disabled:opacity-60"
+              className="flex w-full items-center justify-center gap-2 rounded-md bg-[#2563eb] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#1d4ed8] disabled:opacity-60"
             >
               <Lock className="h-4 w-4" />
               {loading ? t("login.submitting") : t("login.submit")}
@@ -161,7 +161,7 @@ export default function LoginPage() {
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
                 placeholder={t("login.codePlaceholder")}
-                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-sm tracking-widest text-[#1d1729] outline-none transition focus:border-[#6c5fc7]"
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-sm tracking-widest text-[#1d1729] outline-none transition focus:border-[#2563eb]"
               />
             </div>
 
@@ -180,7 +180,7 @@ export default function LoginPage() {
               <button
                 type="submit"
                 disabled={loading}
-                className="flex flex-1 items-center justify-center gap-2 rounded-md bg-[#6c5fc7] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#5847b5] disabled:opacity-60"
+                className="flex flex-1 items-center justify-center gap-2 rounded-md bg-[#2563eb] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#1d4ed8] disabled:opacity-60"
               >
                 <KeyRound className="h-4 w-4" />
                 {loading ? t("login.verifying") : t("login.verify")}

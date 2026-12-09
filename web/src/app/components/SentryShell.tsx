@@ -168,7 +168,7 @@ export function SentryShell({
                   onClick={() => onSelectRail(item.id)}
                   className={`flex w-full flex-col items-center justify-center gap-0.5 rounded-md py-1.5 transition ${
                     active
-                      ? "bg-[#f3effb] text-[#6c5fc7]"
+                      ? "bg-[#eff6ff] text-[#2563eb]"
                       : "text-[#5f5670] hover:bg-[#f6f5f9] hover:text-[#1d1729]"
                   }`}
                 >
@@ -322,7 +322,7 @@ export function SentryShell({
                 <button
                   type="button"
                   onClick={onOpenNewProject}
-                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-semibold text-[#6c5fc7] hover:bg-[#f3effb]"
+                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-semibold text-[#2563eb] hover:bg-[#eff6ff]"
                   title={isZh ? "新建项目" : "New Project"}
                 >
                   <Plus className="h-3 w-3" />
@@ -351,7 +351,7 @@ export function SentryShell({
                         onClick={() => onSelectProject(p)}
                         className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition ${
                           selected
-                            ? "border border-[#d8d0f2] bg-[#f3effb] font-semibold text-[#4c3ca8]"
+                            ? "border border-[#bfdbfe] bg-[#eff6ff] font-semibold text-[#1e40af]"
                             : "border border-transparent text-[#4b4259] hover:bg-[#f2f0f7]"
                         }`}
                       >
@@ -378,11 +378,11 @@ export function SentryShell({
                     }}
                     className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] transition ${
                       railSection === "issues" && issueView === "setup"
-                        ? "border border-[#d8d0f2] bg-[#f3effb] font-semibold text-[#4c3ca8]"
+                        ? "border border-[#bfdbfe] bg-[#eff6ff] font-semibold text-[#1e40af]"
                         : "border border-transparent text-[#4b4259] hover:bg-[#f2f0f7]"
                     }`}
                   >
-                    <SlidersHorizontal className="h-3.5 w-3.5 text-[#6c5fc7]" />
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[#2563eb]" />
                     {isZh ? "AI 引导与行程配置" : "AI Setup & Schedule"}
                   </button>
 
@@ -398,7 +398,7 @@ export function SentryShell({
                         }}
                         className={`flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-[12.5px] transition ${
                           active
-                            ? "border border-[#d8d0f2] bg-[#f3effb] font-semibold text-[#4c3ca8]"
+                            ? "border border-[#bfdbfe] bg-[#eff6ff] font-semibold text-[#1e40af]"
                             : "border border-transparent text-[#4b4259] hover:bg-[#f2f0f7] hover:text-[#1d1729]"
                         }`}
                       >
@@ -430,7 +430,7 @@ export function SentryShell({
                         }}
                         className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] transition ${
                           railSection === "explore"
-                            ? "border border-[#d8d0f2] bg-[#f3effb] font-semibold text-[#4c3ca8]"
+                            ? "border border-[#bfdbfe] bg-[#eff6ff] font-semibold text-[#1e40af]"
                             : "border border-transparent text-[#4b4259] hover:bg-[#f2f0f7]"
                         }`}
                       >
@@ -446,7 +446,7 @@ export function SentryShell({
                         }}
                         className={`flex w-full items-center rounded-md pl-7 pr-2.5 py-1.5 text-left text-[12.5px] transition ${
                           railSection === "monitors"
-                            ? "border border-[#d8d0f2] bg-[#f3effb] font-semibold text-[#4c3ca8]"
+                            ? "border border-[#bfdbfe] bg-[#eff6ff] font-semibold text-[#1e40af]"
                             : "border border-transparent text-[#4b4259] hover:bg-[#f2f0f7]"
                         }`}
                       >
@@ -483,7 +483,7 @@ export function SentryShell({
                     ? "bg-emerald-50 text-emerald-700"
                     : activeProject.status === "paused"
                       ? "bg-amber-50 text-amber-700"
-                      : "bg-[#f3effb] text-[#5847b5]"
+                      : "bg-[#eff6ff] text-[#1d4ed8]"
                 }`}
               >
                 {activeProject.status}
@@ -530,7 +530,7 @@ export function SentryShell({
               onClick={onOpenAiSummary}
               className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#dcd8e6] bg-white px-2.5 text-[12px] font-medium text-[#2b223d] transition hover:bg-[#f7f6fa]"
             >
-              <Sparkles className="h-3.5 w-3.5 text-[#6c5fc7]" />
+              <Sparkles className="h-3.5 w-3.5 text-[#2563eb]" />
               {t("header.askAi")}
             </button>
 
@@ -539,7 +539,7 @@ export function SentryShell({
               onClick={onToggleDryRun}
               className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition ${
                 dryRun
-                  ? "border-[#c7bcf0] bg-[#f3effb] text-[#4c3ca8]"
+                  ? "border-[#93c5fd] bg-[#eff6ff] text-[#1e40af]"
                   : "border-[#dcd8e6] bg-white text-[#4b4259] hover:bg-[#f7f6fa]"
               }`}
               title={t("header.dryRunTip")}

@@ -157,7 +157,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
               onClick={() => setActiveStep(s.id)}
               className={`flex-1 rounded px-3 py-2 text-xs font-semibold transition ${
                 active
-                  ? "bg-[#6c5fc7] text-white shadow-xs"
+                  ? "bg-[#2563eb] text-white shadow-xs"
                   : disabled
                     ? "cursor-not-allowed text-[#b2abc2]"
                     : "text-[#4b4259] hover:bg-white"
@@ -211,7 +211,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                   ? "例如：这是一个全天候运维巡查机器人，负责监控内部核心用户服务与订单服务的接口健康、响应延迟、TLS 证书有效期以及基础安全响应头。"
                   : "e.g. A 24/7 ops patrol agent monitoring internal user & order APIs for availability, latency, TLS cert expiry, and security headers."
               }
-              className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs leading-relaxed text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+              className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs leading-relaxed text-[#1d1729] outline-none focus:border-[#2563eb]"
             />
           </div>
 
@@ -219,7 +219,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
             <button
               type="submit"
               disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[#6c5fc7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5847b5] disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#2563eb] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
             >
               <Sparkles className="h-3.5 w-3.5" />
               {loading
@@ -264,13 +264,13 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                     value={answers[q.key] ?? ""}
                     onChange={(e) => setAnswers((prev) => ({ ...prev, [q.key]: e.target.value }))}
                     placeholder={q.placeholder}
-                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
                   />
                 ) : q.field_type === "select" ? (
                   <select
                     value={answers[q.key] ?? q.default}
                     onChange={(e) => setAnswers((prev) => ({ ...prev, [q.key]: e.target.value }))}
-                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
                   >
                     {(q.options.length ? q.options : ["basic", "standard"]).map((opt) => (
                       <option key={opt} value={opt}>
@@ -285,7 +285,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                     value={answers[q.key] ?? ""}
                     onChange={(e) => setAnswers((prev) => ({ ...prev, [q.key]: e.target.value }))}
                     placeholder={q.placeholder}
-                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
                   />
                 )}
 
@@ -305,7 +305,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
             <button
               type="submit"
               disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[#6c5fc7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5847b5] disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#2563eb] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
             >
               <Sparkles className="h-3.5 w-3.5" />
               {loading
@@ -325,8 +325,8 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
       {activeStep === 3 && plan && (
         <div className="space-y-4">
           {/* AI 规划摘要 */}
-          <div className="rounded-md border border-[#d8d0f2] bg-[#f3effb] p-4 text-xs text-[#2b223d]">
-            <div className="mb-1 flex items-center gap-1.5 font-bold text-[#4c3ca8]">
+          <div className="rounded-md border border-[#bfdbfe] bg-[#eff6ff] p-4 text-xs text-[#2b223d]">
+            <div className="mb-1 flex items-center gap-1.5 font-bold text-[#1e40af]">
               <Sparkles className="h-3.5 w-3.5" />
               {isZh ? "AI 定制的无人值守方案" : "AI-Designed Autonomous Patrol Plan"}
             </div>
@@ -336,7 +336,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
           {/* 人工限定行程与输出要求 */}
           <div className="space-y-4 rounded-md border border-[#e2dfec] bg-white p-5">
             <div className="flex items-center gap-1.5 text-sm font-bold text-[#1d1729]">
-              <Clock className="h-4 w-4 text-[#6c5fc7]" />
+              <Clock className="h-4 w-4 text-[#2563eb]" />
               {isZh ? "人工限定行程与长期输出要求" : "Human-in-the-loop Schedule & Output Guardrails"}
             </div>
 
@@ -352,7 +352,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                   onChange={(e) =>
                     setPlan({ ...plan, interval_minutes: Math.max(1, Number(e.target.value) || 15) })
                   }
-                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
                 />
               </div>
 
@@ -368,7 +368,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                       output_spec: { ...plan.output_spec, notify_min_severity: e.target.value },
                     })
                   }
-                  className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-1.5 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                  className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-1.5 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
                 >
                   <option value="info">info</option>
                   <option value="warning">warning</option>
@@ -390,7 +390,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                       cooldown_minutes: Math.max(1, Number(e.target.value) || 60),
                     })
                   }
-                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
                 />
               </div>
             </div>
@@ -408,7 +408,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                     output_spec: { ...plan.output_spec, custom_instructions: e.target.value },
                   })
                 }
-                className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
+                className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
               />
             </div>
 
@@ -431,12 +431,12 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                         next[idx] = { ...task, enabled: e.target.checked };
                         setPlan({ ...plan, tasks: next });
                       }}
-                      className="mt-0.5 h-3.5 w-3.5 rounded border-[#cfcadd] text-[#6c5fc7]"
+                      className="mt-0.5 h-3.5 w-3.5 rounded border-[#cfcadd] text-[#2563eb]"
                     />
                     <div>
                       <div className="font-semibold text-[#2b223d]">
                         {task.name}{" "}
-                        <span className="ml-1 rounded bg-[#f3effb] px-1.5 py-0.5 text-[10px] uppercase text-[#5847b5]">
+                        <span className="ml-1 rounded bg-[#eff6ff] px-1.5 py-0.5 text-[10px] uppercase text-[#1d4ed8]">
                           {task.category}
                         </span>
                       </div>
@@ -474,7 +474,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
           {/* 链接通知通道 */}
           <div className="space-y-3 rounded-md border border-[#e2dfec] bg-white p-5">
             <div className="flex items-center gap-1.5 text-sm font-bold text-[#1d1729]">
-              <Bell className="h-4 w-4 text-[#6c5fc7]" />
+              <Bell className="h-4 w-4 text-[#2563eb]" />
               {isZh ? "链接通知通道（可选）" : "Connect Notifications (Optional)"}
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -489,7 +489,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                     setNotification({ ...notification, feishu_webhook_url: e.target.value })
                   }
                   placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#6c5fc7]"
+                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#2563eb]"
                 />
               </div>
               <div>
@@ -503,7 +503,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                     setNotification({ ...notification, feishu_webhook_secret: e.target.value })
                   }
                   placeholder={isZh ? "未启用加签可留空" : "Optional"}
-                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#6c5fc7]"
+                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#2563eb]"
                 />
               </div>
               <div>
@@ -517,7 +517,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                     setNotification({ ...notification, generic_webhook_url: e.target.value })
                   }
                   placeholder="https://alerts.internal/webhook"
-                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#6c5fc7]"
+                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#2563eb]"
                 />
               </div>
               <div>
@@ -531,7 +531,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                     setNotification({ ...notification, generic_webhook_token: e.target.value })
                   }
                   placeholder={isZh ? "可选" : "Optional"}
-                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#6c5fc7]"
+                  className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#2563eb]"
                 />
               </div>
             </div>
@@ -560,7 +560,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
                 type="button"
                 disabled={loading}
                 onClick={() => void handleSavePlan(true)}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#6c5fc7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5847b5] disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#2563eb] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
               >
                 <Play className="h-3.5 w-3.5" />
                 {loading
