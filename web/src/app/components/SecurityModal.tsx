@@ -2,6 +2,7 @@
 
 import { FormEvent, useState } from "react";
 import { AlertTriangle, CheckCircle2, Copy, ShieldCheck, ShieldOff, X } from "lucide-react";
+import { useI18n } from "@/i18n/I18nProvider";
 
 interface SecurityModalProps {
   username: string;
@@ -16,6 +17,7 @@ export function SecurityModal({
   onClose,
   onUpdated,
 }: SecurityModalProps) {
+  const { t } = useI18n();
   const [setupData, setSetupData] = useState<{ secret: string; qr_data_uri: string } | null>(null);
   const [verifyCode, setVerifyCode] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
@@ -93,17 +95,17 @@ export function SecurityModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1d1729]/30 p-4">
+      <div className="w-full max-w-md rounded-xl border border-[#e2dfec] bg-white p-6 shadow-xl">
         <div className="mb-4 flex items-center justify-between">
           <div>
-            <h2 className="text-base font-bold text-slate-900">账号安全与 2FA 设置</h2>
-            <p className="text-xs text-slate-500">当前管理员：{username}</p>
+            <h2 className="text-base font-bold text-[#1d1729]">{t("sec.title")}</h2>
+            <p className="text-xs text-[#6e6580]">{t("sec.currentAdmin", { username })}</p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            className="rounded-lg p-1.5 text-[#6e6580] hover:bg-[#f4f2f8] hover:text-[#1d1729]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -116,20 +118,19 @@ export function SecurityModal({
           </div>
         )}
 
-        {/* 刚开启 2FA：一次性展示恢复码 */}
         {recoveryCodes ? (
           <div className="space-y-4">
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-800">
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-800">
               <div className="mb-1 flex items-center gap-1.5 font-semibold">
                 <CheckCircle2 className="h-4 w-4" />
-                2FA 已成功开启！请立即妥善保存以下一次性恢复码
+                {t("sec.enabledTitle")}
               </div>
-              每个恢复码仅可使用一次，关闭弹窗后将无法再次查看。
+              {t("sec.enabledHint")}
             </div>
 
-            <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs text-slate-800">
+            <div className="grid grid-cols-2 gap-2 rounded-lg border border-[#e2dfec] bg-[#faf9fc] p-3 font-mono text-xs text-[#1d1729]">
               {recoveryCodes.map((c) => (
-                <div key={c} className="rounded bg-white px-2.5 py-1.5 text-center border border-slate-200">
+                <div key={c} className="rounded border border-[#e2dfec] bg-white px-2.5 py-1.5 text-center">
                   {c}
                 </div>
               ))}
@@ -139,10 +140,10 @@ export function SecurityModal({
               <button
                 type="button"
                 onClick={() => void handleCopyCodes()}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs font-medium text-[#3e3446] hover:bg-[#faf9fc]"
               >
                 <Copy className="h-3.5 w-3.5" />
-                {copied ? "已复制全部恢复码" : "复制全部恢复码"}
+                {copied ? t("sec.copied") : t("sec.copyAll")}
               </button>
               <button
                 type="button"
@@ -150,58 +151,55 @@ export function SecurityModal({
                   setRecoveryCodes(null);
                   onClose();
                 }}
-                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                className="rounded-md bg-[#6c5fc7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5847b5]"
               >
-                我已保存
+                {t("sec.saved")}
               </button>
             </div>
           </div>
         ) : !totpEnabled ? (
-          /* 未开启 2FA */
           <div className="space-y-4">
             {!setupData ? (
               <>
-                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
-                  当前尚未开启两步验证（2FA）。建议绑定 Google Authenticator / 1Password / 飞书安全中心，防止密码泄露导致巡查台被未授权访问。
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
+                  {t("sec.notEnabledHint")}
                 </div>
                 <button
                   type="button"
                   disabled={loading}
                   onClick={() => void handleStartSetup()}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                  className="flex w-full items-center justify-center gap-2 rounded-md bg-[#6c5fc7] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#5847b5] disabled:opacity-60"
                 >
                   <ShieldCheck className="h-4 w-4" />
-                  {loading ? "生成密钥中..." : "开始绑定 TOTP 认证器"}
+                  {loading ? t("sec.generating") : t("sec.startBind")}
                 </button>
               </>
             ) : (
               <form onSubmit={handleEnable} className="space-y-4">
-                <div className="flex flex-col items-center rounded-xl border border-slate-200 bg-white p-4">
+                <div className="flex flex-col items-center rounded-lg border border-[#e2dfec] bg-white p-4">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={setupData.qr_data_uri}
                     alt="2FA TOTP QR Code"
-                    className="h-44 w-44 rounded-lg border border-slate-100"
+                    className="h-44 w-44 rounded-lg border border-[#efedf5]"
                   />
-                  <p className="mt-2 text-xs text-slate-500">
-                    使用认证器 App 扫描上方二维码，或手动输入密钥：
-                  </p>
-                  <code className="mt-1 rounded bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-800 select-all">
+                  <p className="mt-2 text-xs text-[#6e6580]">{t("sec.scanHint")}</p>
+                  <code className="mt-1 select-all rounded bg-[#f4f2f8] px-2.5 py-1 font-mono text-xs text-[#1d1729]">
                     {setupData.secret}
                   </code>
                 </div>
 
                 <div>
-                  <label className="mb-1.5 block text-xs font-medium text-slate-700">
-                    输入认证器生成的 6 位验证码确认绑定
+                  <label className="mb-1.5 block text-xs font-medium text-[#3e3446]">
+                    {t("sec.enterCodeLabel")}
                   </label>
                   <input
                     type="text"
                     required
                     value={verifyCode}
                     onChange={(e) => setVerifyCode(e.target.value)}
-                    placeholder="6 位数字验证码"
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm tracking-widest text-slate-900 outline-none focus:border-slate-900"
+                    placeholder={t("sec.enterCodePlaceholder")}
+                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-sm tracking-widest text-[#1d1729] outline-none focus:border-[#6c5fc7]"
                   />
                 </div>
 
@@ -209,56 +207,55 @@ export function SecurityModal({
                   <button
                     type="button"
                     onClick={() => setSetupData(null)}
-                    className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    className="rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs font-medium text-[#3e3446] hover:bg-[#faf9fc]"
                   >
-                    取消
+                    {t("common.cancel")}
                   </button>
                   <button
                     type="submit"
                     disabled={loading}
-                    className="flex-1 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                    className="flex-1 rounded-md bg-[#6c5fc7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5847b5] disabled:opacity-60"
                   >
-                    {loading ? "校验中..." : "确认开启 2FA"}
+                    {loading ? t("sec.verifying") : t("sec.confirmEnable")}
                   </button>
                 </div>
               </form>
             )}
           </div>
         ) : (
-          /* 已开启 2FA */
           <form onSubmit={handleDisable} className="space-y-4">
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-800">
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-800">
               <div className="flex items-center gap-1.5 font-semibold">
                 <ShieldCheck className="h-4 w-4" />
-                两步验证（TOTP 2FA）已开启保护
+                {t("sec.protected")}
               </div>
             </div>
 
-            <div className="space-y-3 border-t border-slate-100 pt-3">
-              <p className="text-xs font-medium text-slate-700">如需关闭 2FA，请验证当前密码与动态码：</p>
+            <div className="space-y-3 border-t border-[#efedf5] pt-3">
+              <p className="text-xs font-medium text-[#3e3446]">{t("sec.disablePrompt")}</p>
               <input
                 type="password"
                 required
                 value={disablePassword}
                 onChange={(e) => setDisablePassword(e.target.value)}
-                placeholder="当前管理员密码"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-slate-900"
+                placeholder={t("sec.currentPassword")}
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
               />
               <input
                 type="text"
                 required
                 value={disableCode}
                 onChange={(e) => setDisableCode(e.target.value)}
-                placeholder="6 位动态码或恢复码"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-slate-900"
+                placeholder={t("sec.codeOrRecovery")}
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-xs text-[#1d1729] outline-none focus:border-[#6c5fc7]"
               />
               <button
                 type="submit"
                 disabled={loading}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-60"
+                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-60"
               >
                 <ShieldOff className="h-3.5 w-3.5" />
-                {loading ? "处理中..." : "关闭 2FA"}
+                {loading ? t("sec.processing") : t("sec.disableBtn")}
               </button>
             </div>
           </form>

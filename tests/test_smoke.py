@@ -234,3 +234,94 @@ def test_web_app_internal_token_guard(tmp_path: Path) -> None:
         # 携带正确 Internal Token 但未登录 -> 返回 401
         unauth_resp = client.get("/api/status", headers={"X-Internal-Token": "super-secret-token"})
         assert unauth_resp.status_code == 401
+
+
+def test_project_autoloop_wizard_flow(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from inno_scout.config import AppSettings
+    from inno_scout.web import create_app
+
+    settings = AppSettings(
+        state_db_path=tmp_path / "projects_state.db",
+        internal_api_token="",
+        admin_username="admin",
+        admin_password="pw",
+    )
+    web_app = create_app(
+        config_path=Path("config/targets.example.yaml"),
+        mock_ai=True,
+        enable_scheduler=False,
+        settings=settings,
+    )
+
+    with TestClient(web_app) as client:
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "pw"})
+        headers = {"X-Session-Token": login.json()["session_token"]}
+
+        # 1. 新建项目
+        created = client.post(
+            "/api/projects",
+            json={"name": "核心交易运维助手", "role": "ops_patrol", "goal": ""},
+            headers=headers,
+        )
+        assert created.status_code == 200
+        pid = created.json()["project"]["id"]
+        assert created.json()["project"]["status"] == "draft"
+
+        # 2. 输入目标 -> AI 索取所需信息
+        intake = client.post(
+            f"/api/projects/{pid}/intake",
+            json={"goal": "监控内部用户与订单服务的健康状态与 TLS 证书安全"},
+            headers=headers,
+        )
+        assert intake.status_code == 200
+        questions = intake.json()["project"]["intake_questions"]
+        assert len(questions) >= 4
+        assert intake.json()["project"]["status"] == "intake"
+
+        # 3. 填写信息 -> AI 定制巡查行程与输出要求
+        planned = client.post(
+            f"/api/projects/{pid}/plan",
+            json={
+                "answers": {
+                    "services": "user-api|https://example.com|/health\norder-api|https://example.org|/ping",
+                    "owner": "sre-team",
+                    "interval_minutes": "10",
+                    "latency_warn_ms": "1200",
+                    "security_level": "standard",
+                    "output_requirement": "仅在 Warning 以上告警",
+                }
+            },
+            headers=headers,
+        )
+        assert planned.status_code == 200
+        proj = planned.json()["project"]
+        assert proj["status"] == "planning"
+        assert proj["plan"]["interval_minutes"] == 10
+        assert len(proj["plan"]["patrol_config"]["services"]) == 2
+
+        # 4. 人工限定行程 + 配置通知
+        proj["plan"]["interval_minutes"] = 5
+        updated = client.put(
+            f"/api/projects/{pid}/plan",
+            json={
+                "plan": proj["plan"],
+                "notification": {
+                    "feishu_webhook_url": "https://open.feishu.cn/mock",
+                    "feishu_webhook_secret": "",
+                    "generic_webhook_url": "",
+                    "generic_webhook_token": "",
+                    "cooldown_minutes": 30,
+                },
+            },
+            headers=headers,
+        )
+        assert updated.status_code == 200
+        assert updated.json()["project"]["plan"]["interval_minutes"] == 5
+        assert updated.json()["project"]["notification"]["cooldown_minutes"] == 30
+
+        # 5. 列表与删除
+        listed = client.get("/api/projects", headers=headers)
+        assert len(listed.json()["projects"]) == 1
+        assert client.delete(f"/api/projects/{pid}", headers=headers).status_code == 200

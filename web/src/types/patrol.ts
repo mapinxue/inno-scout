@@ -69,3 +69,93 @@ export interface RunDetail extends RunSummary {
   report: PatrolReport | null;
   observations: Observation[];
 }
+
+export type ProjectStatus = "draft" | "intake" | "planning" | "active" | "paused";
+
+export interface IntakeField {
+  key: string;
+  label: string;
+  field_type: "text" | "textarea" | "number" | "select" | string;
+  required: boolean;
+  placeholder: string;
+  default: string;
+  help_text: string;
+  options: string[];
+}
+
+export interface OutputSpec {
+  language: string;
+  summary_style: string;
+  notify_min_severity: string;
+  custom_instructions: string;
+}
+
+export interface NotificationConfig {
+  feishu_webhook_url: string;
+  feishu_webhook_secret: string;
+  generic_webhook_url: string;
+  generic_webhook_token: string;
+  cooldown_minutes: number;
+}
+
+export interface ScheduledTaskSpec {
+  name: string;
+  category: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface ServiceTargetConfig {
+  name: string;
+  owner: string;
+  base_url: string;
+  health: {
+    enabled: boolean;
+    path: string;
+    expected_status: number[];
+    latency_warn_ms?: number | null;
+  };
+  security: {
+    enabled: boolean;
+    check_tls: boolean;
+    check_headers: boolean;
+    sensitive_paths: string[];
+  };
+}
+
+export interface ProjectPlan {
+  summary: string;
+  interval_minutes: number;
+  tasks: ScheduledTaskSpec[];
+  output_spec: OutputSpec;
+  patrol_config: {
+    patrol_name: string;
+    defaults: {
+      timeout_seconds: number;
+      latency_warn_ms: number;
+      cert_warn_days: number;
+      cooldown_minutes: number;
+    };
+    services: ServiceTargetConfig[];
+  };
+}
+
+export interface ProjectRecord {
+  id: number;
+  name: string;
+  role: string;
+  goal: string;
+  status: ProjectStatus;
+  intake_questions: IntakeField[];
+  intake_answers: Record<string, unknown>;
+  plan: ProjectPlan | null;
+  notification: NotificationConfig;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_severity: Severity | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  is_running?: boolean;
+  services_count?: number;
+}

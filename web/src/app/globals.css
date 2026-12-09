@@ -2,8 +2,30 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --sentry-purple: #6c5fc7;
+  --sentry-purple-hover: #5847b5;
+  --sentry-purple-soft: #f3effb;
+  --sentry-border: #e6e4ec;
+  --sentry-sidebar-bg: #fbfafc;
+}
+
 body {
   background-color: #ffffff;
-  color: #0f172a;
+  color: #1d1729;
+  font-family: -apple-system, BlinkMacSystemFont, "Rubik", "Inter", "Segoe UI", Roboto, "PingFang SC", sans-serif;
   min-height: 100vh;
+}
+
+/* 细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: #d8d4e3;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
 }

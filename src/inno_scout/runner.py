@@ -55,10 +55,11 @@ class PatrolRunner:
         *,
         dry_run: bool = False,
         notify_on_ok: bool = False,
+        project_id: int | None = None,
     ) -> PatrolOutcome:
         observations = await self.collect_all(config)
         report = await self.analyzer.analyze(config.patrol_name, observations)
-        self.state_store.record_run(report, observations)
+        self.state_store.record_run(report, observations, project_id=project_id)
 
         actionable = report.actionable_findings
         alertable = self.state_store.filter_alertable_findings(

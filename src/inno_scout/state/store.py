@@ -47,6 +47,8 @@ class StateStore:
                 conn.execute("ALTER TABLE patrol_runs ADD COLUMN report_json TEXT")
             if "observations_json" not in existing_cols:
                 conn.execute("ALTER TABLE patrol_runs ADD COLUMN observations_json TEXT")
+            if "project_id" not in existing_cols:
+                conn.execute("ALTER TABLE patrol_runs ADD COLUMN project_id INTEGER")
 
             conn.execute(
                 """
@@ -64,6 +66,7 @@ class StateStore:
         self,
         report: PatrolReport,
         observations: list[Observation] | None = None,
+        project_id: int | None = None,
     ) -> int:
         report_json = report.model_dump_json()
         observations_json = json.dumps(
@@ -75,8 +78,8 @@ class StateStore:
                 """
                 INSERT INTO patrol_runs (
                     patrol_name, overall_severity, findings_count, executive_summary,
-                    created_at, report_json, observations_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    created_at, report_json, observations_json, project_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report.patrol_name,
@@ -86,22 +89,36 @@ class StateStore:
                     report.generated_at.isoformat(),
                     report_json,
                     observations_json,
+                    project_id,
                 ),
             )
             return int(cursor.lastrowid or 0)
 
-    def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+    def list_runs(self, limit: int = 20, project_id: int | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, patrol_name, overall_severity, findings_count,
-                       executive_summary, created_at
-                FROM patrol_runs
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            if project_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, project_id, patrol_name, overall_severity, findings_count,
+                           executive_summary, created_at
+                    FROM patrol_runs
+                    WHERE project_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (project_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, project_id, patrol_name, overall_severity, findings_count,
+                           executive_summary, created_at
+                    FROM patrol_runs
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
         return [dict(row) for row in rows]
 
     def get_run(self, run_id: int) -> dict[str, Any] | None:
@@ -114,11 +131,17 @@ class StateStore:
             return None
         return self._deserialize_run(row)
 
-    def get_latest_run(self) -> dict[str, Any] | None:
+    def get_latest_run(self, project_id: int | None = None) -> dict[str, Any] | None:
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM patrol_runs ORDER BY id DESC LIMIT 1"
-            ).fetchone()
+            if project_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM patrol_runs WHERE project_id = ? ORDER BY id DESC LIMIT 1",
+                    (project_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM patrol_runs ORDER BY id DESC LIMIT 1"
+                ).fetchone()
         if row is None:
             return None
         return self._deserialize_run(row)

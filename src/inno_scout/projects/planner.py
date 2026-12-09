@@ -1,0 +1,339 @@
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+from urllib.parse import urlparse
+
+from openai import AsyncOpenAI
+
+from inno_scout.config import (
+    AppSettings,
+    HealthCheckConfig,
+    PatrolConfig,
+    PatrolDefaults,
+    SecurityCheckConfig,
+    ServiceTarget,
+)
+from inno_scout.projects.models import (
+    IntakeField,
+    OutputSpec,
+    ProjectPlan,
+    ProjectRecord,
+    ScheduledTaskSpec,
+)
+
+INTAKE_SYSTEM_PROMPT = """你是一名资深运维架构师与 AI Agent 编排顾问。
+管理员刚刚创建了一个无人值守的运维值守项目，并描述了项目目标。
+请分析该目标，判断启动无人值守巡查前必须向管理员索取哪些关键信息，并返回 JSON 对象：
+{
+  "questions": [
+    {
+      "key": "英文下划线字段名",
+      "label": "清晰的中文问题标题",
+      "field_type": "text | textarea | number | select",
+      "required": true,
+      "placeholder": "填写示例",
+      "default": "合理默认值（可为空）",
+      "help_text": "简短说明为什么需要该信息",
+      "options": ["仅 select 类型填写"]
+    }
+  ]
+}
+要求：
+1. 必须包含 key 为 "services"（textarea，每行一个服务，格式：服务名|URL|健康检查路径）和 "interval_minutes"（number，巡查频率分钟）两个核心字段，方便后续自动生成可执行巡查计划。
+2. 总共 4 到 6 个高价值问题，简洁务实。
+3. 仅返回合法 JSON，不要包含额外解释。
+"""
+
+PLAN_SYSTEM_PROMPT = """你是一名资深 SRE 与 AI Agent 调度规划师。
+请根据项目目标与管理员填写的信息，定制一份长期无人值守运行行程与输出规范，返回 JSON：
+{
+  "summary": "2-3 句中文说明该 Agent 的值守方案与工作节奏",
+  "interval_minutes": 15,
+  "tasks": [
+    {
+      "name": "任务名称",
+      "category": "health | security",
+      "description": "该任务每次巡查做什么、判断标准是什么",
+      "enabled": true
+    }
+  ],
+  "output_spec": {
+    "language": "zh",
+    "summary_style": "concise | detailed",
+    "notify_min_severity": "info | warning | critical",
+    "custom_instructions": "对每次巡查报告与告警输出的附加约束"
+  }
+}
+仅返回合法 JSON。
+"""
+
+
+def _extract_json(raw_text: str) -> dict[str, Any]:
+    text = raw_text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1)
+    return json.loads(text)
+
+
+def _default_ops_questions(goal: str) -> list[IntakeField]:
+    want_security = any(k in goal.lower() for k in ("安全", "证书", "tls", "ssl", "security", "头"))
+    return [
+        IntakeField(
+            key="services",
+            label="需要值守的服务列表",
+            field_type="textarea",
+            required=True,
+            placeholder="user-api|https://httpbin.org|/status/200\norder-service|https://httpbin.org|/delay/1",
+            default="user-api|https://httpbin.org|/status/200\norder-service|https://httpbin.org|/delay/1",
+            help_text="每行一个服务，支持「服务名|BaseURL|健康路径」或直接填写 URL。",
+        ),
+        IntakeField(
+            key="owner",
+            label="默认负责团队 / 值班人",
+            field_type="text",
+            required=True,
+            placeholder="backend-team",
+            default="sre-team",
+            help_text="用于异常归属与告警卡片展示。",
+        ),
+        IntakeField(
+            key="interval_minutes",
+            label="期望值守频率（分钟）",
+            field_type="number",
+            required=True,
+            placeholder="15",
+            default="15",
+            help_text="Agent 每隔多少分钟自动巡查一次。",
+        ),
+        IntakeField(
+            key="latency_warn_ms",
+            label="接口延迟预警阈值（毫秒）",
+            field_type="number",
+            required=False,
+            placeholder="1500",
+            default="1500",
+            help_text="超过该响应耗时将触发 Warning 级别告警。",
+        ),
+        IntakeField(
+            key="security_level",
+            label="安全巡查强度",
+            field_type="select",
+            required=True,
+            default="standard" if want_security else "basic",
+            options=["basic", "standard"],
+            help_text="basic：检查 TLS 证书与安全头；standard：额外检测常见配置暴露路径。",
+        ),
+        IntakeField(
+            key="output_requirement",
+            label="长期值守输出要求",
+            field_type="textarea",
+            required=False,
+            placeholder="仅在 Warning 及以上时推送告警，给出简明根因猜测与排查命令建议",
+            default="每次巡查产出简洁中文摘要；发现异常时明确指出影响面与可执行排查建议。",
+            help_text="限定 AI 每次输出报告的风格、重点与告警口径。",
+        ),
+    ]
+
+
+def parse_services_from_answers(
+    project_name: str,
+    answers: dict[str, Any],
+) -> PatrolConfig:
+    raw_services = str(answers.get("services") or "").strip()
+    owner = str(answers.get("owner") or "sre-team").strip() or "sre-team"
+    try:
+        latency_warn_ms = max(100, int(answers.get("latency_warn_ms") or 1500))
+    except (TypeError, ValueError):
+        latency_warn_ms = 1500
+
+    security_level = str(answers.get("security_level") or "basic").strip().lower()
+    sensitive_paths = ["/.env", "/actuator/env"] if security_level == "standard" else []
+
+    targets: list[ServiceTarget] = []
+    for idx, line in enumerate(raw_services.splitlines(), start=1):
+        clean = line.strip()
+        if not clean or clean.startswith("#"):
+            continue
+        parts = [p.strip() for p in clean.split("|")]
+        if len(parts) >= 2:
+            svc_name = parts[0] or f"service-{idx}"
+            base_url = parts[1]
+            health_path = parts[2] if len(parts) >= 3 and parts[2] else "/health"
+        else:
+            base_url = parts[0]
+            parsed = urlparse(base_url)
+            svc_name = (parsed.hostname or f"service-{idx}").replace(".", "-")
+            health_path = parsed.path or "/"
+            if parsed.scheme and parsed.netloc:
+                base_url = f"{parsed.scheme}://{parsed.netloc}"
+
+        if not base_url.startswith(("http://", "https://")):
+            base_url = f"https://{base_url}"
+
+        targets.append(
+            ServiceTarget(
+                name=svc_name,
+                owner=owner,
+                base_url=base_url,
+                health=HealthCheckConfig(
+                    enabled=True,
+                    path=health_path,
+                    expected_status=[200],
+                    latency_warn_ms=latency_warn_ms,
+                ),
+                security=SecurityCheckConfig(
+                    enabled=True,
+                    check_tls=True,
+                    check_headers=True,
+                    sensitive_paths=sensitive_paths,
+                ),
+            )
+        )
+
+    if not targets:
+        targets.append(
+            ServiceTarget(
+                name="demo-api",
+                owner=owner,
+                base_url="https://httpbin.org",
+                health=HealthCheckConfig(enabled=True, path="/status/200", latency_warn_ms=latency_warn_ms),
+                security=SecurityCheckConfig(enabled=True, check_tls=True, check_headers=True),
+            )
+        )
+
+    return PatrolConfig(
+        patrol_name=project_name,
+        defaults=PatrolDefaults(
+            timeout_seconds=10.0,
+            latency_warn_ms=latency_warn_ms,
+            cert_warn_days=14,
+            cooldown_minutes=60,
+        ),
+        services=targets,
+    )
+
+
+class ProjectPlanner:
+    """AI 信息索取与巡查行程定制器（支持 OpenAI 兼容模型 + 本地规则 Mock）。"""
+
+    def __init__(self, settings: AppSettings, *, mock_ai: bool = False) -> None:
+        self.settings = settings
+        self.mock_ai = mock_ai or not bool(settings.llm_api_key.strip())
+        self._client = (
+            None
+            if self.mock_ai
+            else AsyncOpenAI(
+                api_key=settings.llm_api_key,
+                base_url=settings.llm_base_url,
+                timeout=settings.llm_timeout_seconds,
+            )
+        )
+
+    async def generate_intake_questions(self, project: ProjectRecord, goal: str) -> list[IntakeField]:
+        fallback = _default_ops_questions(goal)
+        if self._client is None:
+            return fallback
+
+        user_prompt = f"项目名称：{project.name}\nAgent 角色：{project.role}\n项目目标：{goal}"
+        try:
+            resp = await self._client.chat.completions.create(
+                model=self.settings.llm_model,
+                messages=[
+                    {"role": "system", "content": INTAKE_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.2,
+                response_format={"type": "json_object"},
+            )
+            data = _extract_json(resp.choices[0].message.content or "{}")
+            raw_qs = data.get("questions") or []
+            parsed = [IntakeField.model_validate(q) for q in raw_qs]
+            keys = {q.key for q in parsed}
+            if "services" not in keys:
+                parsed.insert(0, fallback[0])
+            if "interval_minutes" not in keys:
+                parsed.append(fallback[2])
+            return parsed or fallback
+        except Exception:
+            return fallback
+
+    async def generate_plan(
+        self,
+        project: ProjectRecord,
+        answers: dict[str, Any],
+    ) -> ProjectPlan:
+        patrol_config = parse_services_from_answers(project.name, answers)
+        try:
+            interval = max(1, int(answers.get("interval_minutes") or 15))
+        except (TypeError, ValueError):
+            interval = 15
+
+        custom_req = str(answers.get("output_requirement") or "").strip()
+        default_tasks = [
+            ScheduledTaskSpec(
+                name="HTTP 可用性与延迟探针",
+                category="health",
+                description=f"每 {interval} 分钟并发探测 {len(patrol_config.services)} 个服务的健康接口，校验状态码与响应耗时（预警阈值 {patrol_config.defaults.latency_warn_ms}ms）。",
+                enabled=True,
+            ),
+            ScheduledTaskSpec(
+                name="TLS 证书与基础安全头巡查",
+                category="security",
+                description="检查 HTTPS 证书剩余有效期（小于 14 天预警）及关键安全响应头配置完整性。",
+                enabled=True,
+            ),
+        ]
+        default_plan = ProjectPlan(
+            summary=(
+                f"已为「{project.name}」定制全天候无人值守运维行程：每 {interval} 分钟巡查 "
+                f"{len(patrol_config.services)} 个核心服务的健康与安全状态，异常自动汇总并按冷却策略触发通知。"
+            ),
+            interval_minutes=interval,
+            tasks=default_tasks,
+            output_spec=OutputSpec(
+                language="zh",
+                summary_style="concise",
+                notify_min_severity="warning",
+                custom_instructions=custom_req
+                or "输出简洁中文结论，对异常项给出明确排查建议。",
+            ),
+            patrol_config=patrol_config,
+        )
+
+        if self._client is None:
+            return default_plan
+
+        user_prompt = (
+            f"项目名称：{project.name}\n"
+            f"项目目标：{project.goal}\n"
+            f"管理员填写的信息：{json.dumps(answers, ensure_ascii=False, indent=2)}"
+        )
+        try:
+            resp = await self._client.chat.completions.create(
+                model=self.settings.llm_model,
+                messages=[
+                    {"role": "system", "content": PLAN_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.2,
+                response_format={"type": "json_object"},
+            )
+            data = _extract_json(resp.choices[0].message.content or "{}")
+            tasks = [ScheduledTaskSpec.model_validate(t) for t in (data.get("tasks") or [])]
+            output_spec = (
+                OutputSpec.model_validate(data["output_spec"])
+                if isinstance(data.get("output_spec"), dict)
+                else default_plan.output_spec
+            )
+            return ProjectPlan(
+                summary=str(data.get("summary") or default_plan.summary),
+                interval_minutes=max(1, int(data.get("interval_minutes") or interval)),
+                tasks=tasks or default_tasks,
+                output_spec=output_spec,
+                patrol_config=patrol_config,
+            )
+        except Exception:
+            return default_plan

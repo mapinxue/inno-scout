@@ -3,9 +3,12 @@
 import { FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AlertTriangle, KeyRound, Lock, ShieldCheck } from "lucide-react";
+import { useI18n } from "@/i18n/I18nProvider";
+import { LanguageSwitcher } from "../components/LanguageSwitcher";
 
 export default function LoginPage() {
   const router = useRouter();
+  const { t } = useI18n();
   const [step, setStep] = useState<"password" | "totp">("password");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -27,7 +30,7 @@ export default function LoginPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.detail || `登录失败 (HTTP ${res.status})`);
+        throw new Error(data.detail || t("login.failed", { status: res.status }));
       }
 
       if (data.requires_2fa) {
@@ -58,7 +61,7 @@ export default function LoginPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.detail || `验证失败 (HTTP ${res.status})`);
+        throw new Error(data.detail || t("login.verifyFailed", { status: res.status }));
       }
 
       router.replace("/");
@@ -71,15 +74,19 @@ export default function LoginPage() {
   };
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-white px-4 py-12 text-slate-900">
-      <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-7 shadow-sm">
+    <main className="relative flex min-h-screen items-center justify-center bg-white px-4 py-12 text-[#1d1729]">
+      <div className="absolute right-5 top-5">
+        <LanguageSwitcher />
+      </div>
+
+      <div className="w-full max-w-sm rounded-xl border border-[#e2dfec] bg-white p-7 shadow-sm">
         <div className="mb-6 flex items-center gap-3">
-          <div className="grid h-10 w-10 place-items-center rounded-xl bg-slate-900 text-base font-extrabold text-white">
-            IS
+          <div className="grid h-9 w-9 place-items-center rounded-lg bg-[#2da44e] text-base font-extrabold text-white">
+            S
           </div>
           <div>
-            <h1 className="text-lg font-bold tracking-tight text-slate-900">inno-scout</h1>
-            <p className="text-xs text-slate-500">AI 服务健康与安全巡查台</p>
+            <h1 className="text-base font-bold tracking-tight text-[#1d1729]">inno-scout</h1>
+            <p className="text-xs text-[#6e6580]">{t("login.subtitle")}</p>
           </div>
         </div>
 
@@ -93,7 +100,9 @@ export default function LoginPage() {
         {step === "password" ? (
           <form onSubmit={handlePasswordSubmit} className="space-y-4">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-700">管理员账号</label>
+              <label className="mb-1.5 block text-xs font-medium text-[#3e3446]">
+                {t("login.username")}
+              </label>
               <input
                 type="text"
                 required
@@ -102,45 +111,47 @@ export default function LoginPage() {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="admin"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-slate-900"
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-sm text-[#1d1729] outline-none transition focus:border-[#6c5fc7]"
               />
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-700">密码</label>
+              <label className="mb-1.5 block text-xs font-medium text-[#3e3446]">
+                {t("login.password")}
+              </label>
               <input
                 type="password"
                 required
                 autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="请输入密码"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-slate-900"
+                placeholder={t("login.passwordPlaceholder")}
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-sm text-[#1d1729] outline-none transition focus:border-[#6c5fc7]"
               />
             </div>
 
             <button
               type="submit"
               disabled={loading}
-              className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:opacity-60"
+              className="flex w-full items-center justify-center gap-2 rounded-md bg-[#6c5fc7] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#5847b5] disabled:opacity-60"
             >
               <Lock className="h-4 w-4" />
-              {loading ? "登录中..." : "登录控制台"}
+              {loading ? t("login.submitting") : t("login.submit")}
             </button>
           </form>
         ) : (
           <form onSubmit={handleTotpSubmit} className="space-y-4">
-            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs text-slate-600">
-              <div className="mb-1 flex items-center gap-1.5 font-semibold text-slate-800">
+            <div className="rounded-lg border border-[#e2dfec] bg-[#faf9fc] px-3.5 py-3 text-xs text-[#4b4259]">
+              <div className="mb-1 flex items-center gap-1.5 font-semibold text-[#1d1729]">
                 <ShieldCheck className="h-4 w-4 text-emerald-600" />
-                两步验证 (2FA)
+                {t("login.2faTitle")}
               </div>
-              请打开认证器 App（Google / 1Password / 飞书），输入 6 位动态验证码，或输入 8 位一次性恢复码。
+              {t("login.2faHint")}
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-700">
-                6 位动态码 / 恢复码
+              <label className="mb-1.5 block text-xs font-medium text-[#3e3446]">
+                {t("login.codeLabel")}
               </label>
               <input
                 type="text"
@@ -149,8 +160,8 @@ export default function LoginPage() {
                 autoComplete="one-time-code"
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
-                placeholder="例如 123456 或 A1B2-C3D4"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm tracking-widest text-slate-900 outline-none transition focus:border-slate-900"
+                placeholder={t("login.codePlaceholder")}
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-sm tracking-widest text-[#1d1729] outline-none transition focus:border-[#6c5fc7]"
               />
             </div>
 
@@ -162,17 +173,17 @@ export default function LoginPage() {
                   setChallengeToken("");
                   setErrorMsg(null);
                 }}
-                className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                className="rounded-md border border-[#d9d5e3] bg-white px-3 py-2.5 text-xs font-medium text-[#3e3446] hover:bg-[#faf9fc]"
               >
-                返回
+                {t("common.back")}
               </button>
               <button
                 type="submit"
                 disabled={loading}
-                className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:opacity-60"
+                className="flex flex-1 items-center justify-center gap-2 rounded-md bg-[#6c5fc7] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#5847b5] disabled:opacity-60"
               >
                 <KeyRound className="h-4 w-4" />
-                {loading ? "验证中..." : "验证并登录"}
+                {loading ? t("login.verifying") : t("login.verify")}
               </button>
             </div>
           </form>
