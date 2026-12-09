@@ -38,6 +38,8 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const syncKey = `${project.id}:${project.updated_at}`;
+
   useEffect(() => {
     setGoal(project.goal || "");
     const nextAnswers: Record<string, string> = {};
@@ -52,7 +54,9 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
     setActiveStep(project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1);
     setErrorMsg(null);
     setNotice(null);
-  }, [project]);
+    // 仅在切换项目或后端项目真正更新(updated_at变化)时同步，避免15秒轮询清空用户输入
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncKey]);
 
   const handleGenerateIntake = async (e: FormEvent) => {
     e.preventDefault();

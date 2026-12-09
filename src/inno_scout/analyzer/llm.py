@@ -1,40 +1,24 @@
 from __future__ import annotations
 
 import json
-import re
+from dataclasses import dataclass
 from typing import Any
 
-from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
+from pydantic_ai import Agent, RunContext
 
+from inno_scout.ai import build_chat_model
 from inno_scout.analyzer.base import BaseAnalyzer
 from inno_scout.models import Finding, Observation, PatrolReport, Severity
 
 SYSTEM_PROMPT = """你是一名资深 SRE 与应用安全工程师，负责对内部服务的自动化巡查数据进行综合研判。
 
-你会收到一批结构化的巡查观测数据（包含健康检查与安全巡查两类信号）。
+你会收到一批结构化的巡查观测数据（包含健康检查与安全巡查两类信号），也可以调用工具进一步查看失败项或单个服务的明细。
 请完成以下工作：
 1. 综合评估整体风险等级（ok / info / warning / critical）。
 2. 将异常或值得关注的问题提炼为清晰的 findings，避免机械重复原始字段；如果同一服务同时出现健康与安全异常，请指出潜在关联。
 3. 为每条 finding 提供具体、可执行的排查或修复建议（recommendation）。
-4. 仅输出合法的 JSON 对象，不要包含任何额外的 Markdown 说明文字。
-
-输出 JSON 必须严格符合以下字段结构：
-{
-  "overall_severity": "ok | info | warning | critical",
-  "executive_summary": "1-3 句中文总结本次巡查整体结论",
-  "findings": [
-    {
-      "service": "服务名",
-      "category": "health | security",
-      "severity": "ok | info | warning | critical",
-      "title": "简短明确的问题标题",
-      "description": "问题说明与影响评估",
-      "evidence": ["关键证据1", "关键证据2"],
-      "recommendation": "具体可执行的排查或修复建议"
-    }
-  ]
-}
+4. 使用中文输出清晰简洁的 executive_summary 与每条 finding。
 """
 
 
@@ -44,16 +28,60 @@ class _LLMReportPayload(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
 
 
-def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    text = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if fence_match:
-        text = fence_match.group(1)
-    return json.loads(text)
+@dataclass
+class PatrolDeps:
+    patrol_name: str
+    observations: list[Observation]
+
+
+def _create_patrol_agent(
+    *,
+    api_key: str,
+    base_url: str,
+    model: str,
+    timeout_seconds: float,
+) -> Agent[PatrolDeps, _LLMReportPayload]:
+    chat_model = build_chat_model(
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        timeout_seconds=timeout_seconds,
+    )
+    agent: Agent[PatrolDeps, _LLMReportPayload] = Agent(
+        model=chat_model,
+        deps_type=PatrolDeps,
+        output_type=_LLMReportPayload,
+        instructions=SYSTEM_PROMPT,
+        retries=2,
+        model_settings={"temperature": 0.1},
+    )
+
+    @agent.tool
+    def get_failed_observations(ctx: RunContext[PatrolDeps]) -> list[dict[str, Any]]:
+        """获取本次巡查中所有未通过（passed=False）的异常观测明细。"""
+        return [
+            o.model_dump(mode="json")
+            for o in ctx.deps.observations
+            if not o.passed
+        ]
+
+    @agent.tool
+    def get_service_observations(
+        ctx: RunContext[PatrolDeps],
+        service_name: str,
+    ) -> list[dict[str, Any]]:
+        """按服务名查询该服务本次巡查的所有健康与安全观测明细。"""
+        return [
+            o.model_dump(mode="json")
+            for o in ctx.deps.observations
+            if o.service == service_name
+        ]
+
+    return agent
 
 
 class OpenAIAnalyzer(BaseAnalyzer):
-    """基于 OpenAI 兼容协议的 AI 分析器（支持 OpenAI / DeepSeek / 豆包 / 内部网关等）。"""
+    """基于 PydanticAI Agent 的结构化巡查研判器（原生自动校验重试 + Tool Calling）。"""
 
     def __init__(
         self,
@@ -65,11 +93,12 @@ class OpenAIAnalyzer(BaseAnalyzer):
         if not api_key:
             raise ValueError("LLM_API_KEY is required for OpenAIAnalyzer (or run with --mock-ai)")
         self.model = model
-        self.name = f"openai-compat:{model}"
-        self._client = AsyncOpenAI(
+        self.name = f"pydantic-ai:{model}"
+        self._agent = _create_patrol_agent(
             api_key=api_key,
             base_url=base_url,
-            timeout=timeout_seconds,
+            model=model,
+            timeout_seconds=timeout_seconds,
         )
 
     async def analyze(
@@ -84,29 +113,9 @@ class OpenAIAnalyzer(BaseAnalyzer):
             f"原始观测数据（JSON）：\n{json.dumps(serialized, ensure_ascii=False, indent=2)}"
         )
 
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ]
-
-        try:
-            resp = await self._client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=0.1,
-                response_format={"type": "json_object"},
-            )
-        except Exception:
-            # 部分 OpenAI 兼容后端不支持 response_format，自动降级为纯提示词约束
-            resp = await self._client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=0.1,
-            )
-
-        content = resp.choices[0].message.content or "{}"
-        parsed_dict = _extract_json_object(content)
-        payload = _LLMReportPayload.model_validate(parsed_dict)
+        deps = PatrolDeps(patrol_name=patrol_name, observations=observations)
+        result = await self._agent.run(user_prompt, deps=deps)
+        payload = result.output
 
         return PatrolReport(
             patrol_name=patrol_name,

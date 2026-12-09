@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 from urllib.parse import urlparse
 
-from openai import AsyncOpenAI
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent
 
+from inno_scout.ai import build_chat_model
 from inno_scout.config import (
     AppSettings,
     HealthCheckConfig,
@@ -25,57 +26,30 @@ from inno_scout.projects.models import (
 
 INTAKE_SYSTEM_PROMPT = """你是一名资深运维架构师与 AI Agent 编排顾问。
 管理员刚刚创建了一个无人值守的运维值守项目，并描述了项目目标。
-请分析该目标，判断启动无人值守巡查前必须向管理员索取哪些关键信息，并返回 JSON 对象：
-{
-  "questions": [
-    {
-      "key": "英文下划线字段名",
-      "label": "清晰的中文问题标题",
-      "field_type": "text | textarea | number | select",
-      "required": true,
-      "placeholder": "填写示例",
-      "default": "合理默认值（可为空）",
-      "help_text": "简短说明为什么需要该信息",
-      "options": ["仅 select 类型填写"]
-    }
-  ]
-}
+请分析该目标，判断启动无人值守巡查前必须向管理员索取哪些关键信息。
 要求：
-1. 必须包含 key 为 "services"（textarea，每行一个服务，格式：服务名|URL|健康检查路径）和 "interval_minutes"（number，巡查频率分钟）两个核心字段，方便后续自动生成可执行巡查计划。
-2. 总共 4 到 6 个高价值问题，简洁务实。
-3. 仅返回合法 JSON，不要包含额外解释。
+1. 必须包含 key 为 "services"（field_type="textarea"，每行一个服务，格式：服务名|URL|健康检查路径）和 "interval_minutes"（field_type="number"，巡查频率分钟）两个核心字段，方便后续自动生成可执行巡查计划。
+2. 总共 4 到 6 个高价值中文问题，简洁务实，给出合理的 placeholder 与默认值。
 """
 
 PLAN_SYSTEM_PROMPT = """你是一名资深 SRE 与 AI Agent 调度规划师。
-请根据项目目标与管理员填写的信息，定制一份长期无人值守运行行程与输出规范，返回 JSON：
-{
-  "summary": "2-3 句中文说明该 Agent 的值守方案与工作节奏",
-  "interval_minutes": 15,
-  "tasks": [
-    {
-      "name": "任务名称",
-      "category": "health | security",
-      "description": "该任务每次巡查做什么、判断标准是什么",
-      "enabled": true
-    }
-  ],
-  "output_spec": {
-    "language": "zh",
-    "summary_style": "concise | detailed",
-    "notify_min_severity": "info | warning | critical",
-    "custom_instructions": "对每次巡查报告与告警输出的附加约束"
-  }
-}
-仅返回合法 JSON。
+请根据项目目标与管理员填写的信息，定制一份长期无人值守运行行程与输出规范：
+- summary：2-3 句中文说明该 Agent 的值守方案与工作节奏；
+- interval_minutes：建议的值守周期（分钟，正整数）；
+- tasks：2-5 条具体可执行的健康与安全巡查任务；
+- output_spec：限定长期值守输出语言、风格、最低告警等级与附加约束。
 """
 
 
-def _extract_json(raw_text: str) -> dict[str, Any]:
-    text = raw_text.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if fence:
-        text = fence.group(1)
-    return json.loads(text)
+class _IntakePayload(BaseModel):
+    questions: list[IntakeField] = Field(default_factory=list)
+
+
+class _PlanPayload(BaseModel):
+    summary: str
+    interval_minutes: int = 15
+    tasks: list[ScheduledTaskSpec] = Field(default_factory=list)
+    output_spec: OutputSpec = Field(default_factory=OutputSpec)
 
 
 def _default_ops_questions(goal: str) -> list[IntakeField]:
@@ -199,7 +173,11 @@ def parse_services_from_answers(
                 name="demo-api",
                 owner=owner,
                 base_url="https://httpbin.org",
-                health=HealthCheckConfig(enabled=True, path="/status/200", latency_warn_ms=latency_warn_ms),
+                health=HealthCheckConfig(
+                    enabled=True,
+                    path="/status/200",
+                    latency_warn_ms=latency_warn_ms,
+                ),
                 security=SecurityCheckConfig(enabled=True, check_tls=True, check_headers=True),
             )
         )
@@ -217,40 +195,45 @@ def parse_services_from_answers(
 
 
 class ProjectPlanner:
-    """AI 信息索取与巡查行程定制器（支持 OpenAI 兼容模型 + 本地规则 Mock）。"""
+    """基于 PydanticAI Agent 的信息索取与巡查行程定制器（含本地规则兜底）。"""
 
     def __init__(self, settings: AppSettings, *, mock_ai: bool = False) -> None:
         self.settings = settings
         self.mock_ai = mock_ai or not bool(settings.llm_api_key.strip())
-        self._client = (
-            None
-            if self.mock_ai
-            else AsyncOpenAI(
+        if self.mock_ai:
+            self._intake_agent: Agent[None, _IntakePayload] | None = None
+            self._plan_agent: Agent[None, _PlanPayload] | None = None
+        else:
+            chat_model = build_chat_model(
                 api_key=settings.llm_api_key,
                 base_url=settings.llm_base_url,
-                timeout=settings.llm_timeout_seconds,
+                model=settings.llm_model,
+                timeout_seconds=settings.llm_timeout_seconds,
             )
-        )
+            self._intake_agent = Agent(
+                model=chat_model,
+                output_type=_IntakePayload,
+                instructions=INTAKE_SYSTEM_PROMPT,
+                retries=2,
+                model_settings={"temperature": 0.2},
+            )
+            self._plan_agent = Agent(
+                model=chat_model,
+                output_type=_PlanPayload,
+                instructions=PLAN_SYSTEM_PROMPT,
+                retries=2,
+                model_settings={"temperature": 0.2},
+            )
 
     async def generate_intake_questions(self, project: ProjectRecord, goal: str) -> list[IntakeField]:
         fallback = _default_ops_questions(goal)
-        if self._client is None:
+        if self._intake_agent is None:
             return fallback
 
         user_prompt = f"项目名称：{project.name}\nAgent 角色：{project.role}\n项目目标：{goal}"
         try:
-            resp = await self._client.chat.completions.create(
-                model=self.settings.llm_model,
-                messages=[
-                    {"role": "system", "content": INTAKE_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.2,
-                response_format={"type": "json_object"},
-            )
-            data = _extract_json(resp.choices[0].message.content or "{}")
-            raw_qs = data.get("questions") or []
-            parsed = [IntakeField.model_validate(q) for q in raw_qs]
+            result = await self._intake_agent.run(user_prompt)
+            parsed = list(result.output.questions)
             keys = {q.key for q in parsed}
             if "services" not in keys:
                 parsed.insert(0, fallback[0])
@@ -303,7 +286,7 @@ class ProjectPlanner:
             patrol_config=patrol_config,
         )
 
-        if self._client is None:
+        if self._plan_agent is None:
             return default_plan
 
         user_prompt = (
@@ -312,27 +295,13 @@ class ProjectPlanner:
             f"管理员填写的信息：{json.dumps(answers, ensure_ascii=False, indent=2)}"
         )
         try:
-            resp = await self._client.chat.completions.create(
-                model=self.settings.llm_model,
-                messages=[
-                    {"role": "system", "content": PLAN_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.2,
-                response_format={"type": "json_object"},
-            )
-            data = _extract_json(resp.choices[0].message.content or "{}")
-            tasks = [ScheduledTaskSpec.model_validate(t) for t in (data.get("tasks") or [])]
-            output_spec = (
-                OutputSpec.model_validate(data["output_spec"])
-                if isinstance(data.get("output_spec"), dict)
-                else default_plan.output_spec
-            )
+            result = await self._plan_agent.run(user_prompt)
+            payload = result.output
             return ProjectPlan(
-                summary=str(data.get("summary") or default_plan.summary),
-                interval_minutes=max(1, int(data.get("interval_minutes") or interval)),
-                tasks=tasks or default_tasks,
-                output_spec=output_spec,
+                summary=payload.summary or default_plan.summary,
+                interval_minutes=max(1, payload.interval_minutes or interval),
+                tasks=payload.tasks or default_tasks,
+                output_spec=payload.output_spec or default_plan.output_spec,
                 patrol_config=patrol_config,
             )
         except Exception:
