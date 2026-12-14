@@ -19,16 +19,21 @@ import {
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
 import type { Locale, MessageKey } from "@/i18n/messages";
+import { PluginsView } from "./PluginsView";
 import { ProjectWizard } from "./ProjectWizard";
+import { RunnersView } from "./RunnersView";
 import { SecurityModal } from "./SecurityModal";
 import { IssueView, RailSection, SentryShell } from "./SentryShell";
 import type {
   CheckCategory,
   Finding,
   Observation,
+  PluginRecord,
   ProjectRecord,
   RunDetail,
   RunSummary,
+  RunnerRecord,
+  RuntimeEnvStatus,
   Severity,
 } from "@/types/patrol";
 
@@ -158,8 +163,11 @@ export function PatrolDashboard() {
     mock: false,
   });
 
-  // 项目管理状态
+  // 项目、Runner 与插件状态
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [runners, setRunners] = useState<RunnerRecord[]>([]);
+  const [plugins, setPlugins] = useState<PluginRecord[]>([]);
+  const [runtimeEnv, setRuntimeEnv] = useState<RuntimeEnvStatus | null>(null);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newProjName, setNewProjName] = useState("");
@@ -213,9 +221,11 @@ export function PatrolDashboard() {
 
   const loadProjects = useCallback(async () => {
     try {
-      const [meRes, projRes] = await Promise.all([
+      const [meRes, projRes, runnerRes, pluginRes] = await Promise.all([
         fetch("/api/auth/me", { cache: "no-store" }),
         fetch("/api/projects", { cache: "no-store" }),
+        fetch("/api/runners", { cache: "no-store" }),
+        fetch("/api/plugins", { cache: "no-store" }),
       ]);
 
       if (meRes.status === 401 || projRes.status === 401) {
@@ -237,6 +247,15 @@ export function PatrolDashboard() {
         name: data.analyzer_name || "-",
         mock: Boolean(data.mock_ai),
       });
+      if (runnerRes.ok) {
+        const runnerData = await runnerRes.json();
+        setRunners(runnerData.runners || []);
+      }
+      if (pluginRes.ok) {
+        const pluginData = await pluginRes.json();
+        setPlugins(pluginData.plugins || []);
+        setRuntimeEnv(pluginData.runtime_env ?? null);
+      }
     } catch (err) {
       setErrorMsg(
         t("err.connect", { msg: err instanceof Error ? err.message : String(err) }),
@@ -490,6 +509,8 @@ export function PatrolDashboard() {
 
   const pageTitle = useMemo(() => {
     if (railSection === "projects") return isZh ? "AI 值守项目" : "AI Agent Projects";
+    if (railSection === "runners") return isZh ? "Target Runners（执行节点）" : "Target Runners";
+    if (railSection === "plugins") return isZh ? "插件管理（Plugins）" : "Plugins";
     if (!activeProject) return isZh ? "请选择项目" : "Select a Project";
     if (railSection === "explore") return t("view.exploreTitle");
     if (railSection === "monitors") return t("view.monitorsTitle");
@@ -575,7 +596,13 @@ export function PatrolDashboard() {
       onOpenNewProject={() => setShowCreateModal(true)}
       railSection={railSection}
       onSelectRail={(sec) => {
-        if (sec !== "projects" && !activeProject && projects.length > 0) {
+        if (
+          sec !== "projects" &&
+          sec !== "runners" &&
+          sec !== "plugins" &&
+          !activeProject &&
+          projects.length > 0
+        ) {
           handleEnterProject(projects[0]);
           setRailSection(sec);
           return;
@@ -720,10 +747,25 @@ export function PatrolDashboard() {
         </div>
       )}
 
+      {/* === 视图 0B: Target Runners 节点管理 === */}
+      {railSection === "runners" && (
+        <RunnersView runners={runners} onRefresh={() => void loadProjects()} />
+      )}
+
+      {/* === 视图 0C: 插件管理系统 === */}
+      {railSection === "plugins" && (
+        <PluginsView
+          plugins={plugins}
+          runtimeEnv={runtimeEnv}
+          onRefresh={() => void loadProjects()}
+        />
+      )}
+
       {/* === 视图 1A: 项目 AI 引导与行程配置向导 === */}
       {railSection === "issues" && activeProject && issueView === "setup" && (
         <ProjectWizard
           project={activeProject}
+          runners={runners}
           onUpdated={(updated, activated) => {
             setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
             if (activated) {

@@ -150,6 +150,7 @@ export interface ProjectRecord {
   intake_answers: Record<string, unknown>;
   plan: ProjectPlan | null;
   notification: NotificationConfig;
+  runner_id: number | null;
   last_run_at: string | null;
   next_run_at: string | null;
   last_severity: Severity | null;
@@ -158,4 +159,64 @@ export interface ProjectRecord {
   updated_at: string;
   is_running?: boolean;
   services_count?: number;
+}
+
+export type RunnerStatus = "pending" | "online" | "offline";
+
+export interface RunnerRecord {
+  id: number;
+  name: string;
+  description: string;
+  hostname: string;
+  version: string;
+  capabilities: string[];
+  status: RunnerStatus;
+  last_seen_at: string | null;
+  created_at: string;
+}
+
+export type PluginRuntime = "python" | "typescript";
+
+export interface PluginSecretSummary {
+  id: number;
+  plugin_id: number;
+  key_name: string;
+  masked_value: string;
+  is_secret: boolean;
+  description: string;
+  updated_at: string;
+}
+
+export interface PluginRecord {
+  id: number;
+  slug: string;
+  name: string;
+  description: string;
+  runtime: PluginRuntime;
+  enabled: boolean;
+  plugin_md: string;
+  script_code: string;
+  timeout_seconds: number;
+  secrets: PluginSecretSummary[];
+  last_run_at: string | null;
+  last_run_ok: boolean | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RuntimeEnvStatus {
+  python_available: boolean;
+  python_version: string;
+  typescript_available: boolean;
+  typescript_version: string;
+}
+
+export interface PluginExecutionResult {
+  ok: boolean;
+  exit_code: number;
+  duration_ms: number;
+  stdout: string;
+  stderr: string;
+  parsed_json: Record<string, unknown> | unknown[] | null;
+  runtime: PluginRuntime;
 }

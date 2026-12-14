@@ -58,6 +58,23 @@ class PatrolRunner:
         project_id: int | None = None,
     ) -> PatrolOutcome:
         observations = await self.collect_all(config)
+        return await self.process_observations(
+            config,
+            observations,
+            dry_run=dry_run,
+            notify_on_ok=notify_on_ok,
+            project_id=project_id,
+        )
+
+    async def process_observations(
+        self,
+        config: PatrolConfig,
+        observations: list[Observation],
+        *,
+        dry_run: bool = False,
+        notify_on_ok: bool = False,
+        project_id: int | None = None,
+    ) -> PatrolOutcome:
         report = await self.analyzer.analyze(config.patrol_name, observations)
         self.state_store.record_run(report, observations, project_id=project_id)
 

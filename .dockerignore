@@ -9,6 +9,7 @@ __pycache__
 *.py[cod]
 tests
 web
+docs
 dist
 build
 *.egg-info

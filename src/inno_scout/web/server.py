@@ -17,7 +17,14 @@ from inno_scout.analyzer import BaseAnalyzer, MockAnalyzer, OpenAIAnalyzer
 from inno_scout.auth import AuthError, AuthService, UserInfo
 from inno_scout.collectors import DEFAULT_COLLECTORS
 from inno_scout.config import AppSettings, PatrolConfig, load_patrol_config
+from inno_scout.models import Observation
 from inno_scout.notifiers import BaseNotifier, FeishuNotifier, WebhookNotifier
+from inno_scout.plugins import (
+    PluginRuntime,
+    PluginStore,
+    execute_plugin,
+    probe_runtime_env,
+)
 from inno_scout.projects import (
     NotificationConfig,
     ProjectPlan,
@@ -27,6 +34,7 @@ from inno_scout.projects import (
     ProjectStore,
 )
 from inno_scout.runner import PatrolRunner
+from inno_scout.runners import RunnerRecord, RunnerStore, RunnerTaskStatus
 from inno_scout.state import StateStore
 
 
@@ -71,6 +79,55 @@ class PlanGenerateRequest(BaseModel):
 class PlanUpdateRequest(BaseModel):
     plan: ProjectPlan
     notification: NotificationConfig | None = None
+    runner_id: int | None = None
+    update_runner: bool = False
+
+
+class CreateRunnerRequest(BaseModel):
+    name: str
+    description: str = ""
+
+
+class RunnerHeartbeatRequest(BaseModel):
+    hostname: str = ""
+    version: str = ""
+    capabilities: list[str] = Field(default_factory=list)
+
+
+class RunnerReportRequest(BaseModel):
+    observations: list[Observation] = Field(default_factory=list)
+    error: str | None = None
+
+
+class CreatePluginRequest(BaseModel):
+    name: str
+    slug: str = ""
+    description: str = ""
+    runtime: PluginRuntime = PluginRuntime.PYTHON
+    plugin_md: str = ""
+    script_code: str = ""
+    timeout_seconds: int = 30
+
+
+class UpdatePluginRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    runtime: PluginRuntime | None = None
+    enabled: bool | None = None
+    plugin_md: str | None = None
+    script_code: str | None = None
+    timeout_seconds: int | None = None
+
+
+class UpsertPluginSecretRequest(BaseModel):
+    key_name: str
+    value: str
+    is_secret: bool = True
+    description: str = ""
+
+
+class TestPluginRequest(BaseModel):
+    input_payload: dict[str, Any] = Field(default_factory=dict)
 
 
 def _build_notifiers_from_config(
@@ -117,6 +174,8 @@ class ServerRuntime:
     state_store: StateStore
     auth_service: AuthService
     project_store: ProjectStore
+    runner_store: RunnerStore
+    plugin_store: PluginStore
     planner: ProjectPlanner
     runner: PatrolRunner
     lock: asyncio.Lock
@@ -177,6 +236,36 @@ class ServerRuntime:
     ) -> dict[str, Any]:
         if project.plan is None:
             raise HTTPException(status_code=400, detail="该项目尚未完成 AI 行程规划")
+
+        # 若项目绑定了远程 Target Runner，则入队等待该 Runner 在目标内网就地执行
+        if project.runner_id is not None:
+            target_runner = self.runner_store.get_runner(project.runner_id)
+            if target_runner is None:
+                raise HTTPException(status_code=400, detail="绑定的远程 Runner 不存在，请重新选择")
+            if self.runner_store.has_inflight_task(project.id):
+                return {
+                    "dispatched": True,
+                    "runner_id": project.runner_id,
+                    "message": "已有待执行巡查任务在队列中，等待 Runner 拉取",
+                }
+            patrol_config = project.plan.patrol_config.model_copy(deep=True)
+            patrol_config.patrol_name = project.name
+            patrol_config.defaults.cooldown_minutes = project.notification.cooldown_minutes
+            effective_dry_run = self.dry_run if dry_run is None else dry_run
+            task = self.runner_store.enqueue_task(
+                project_id=project.id,
+                runner_id=project.runner_id,
+                patrol_config=patrol_config,
+                dry_run=effective_dry_run,
+                notify_on_ok=notify_on_ok,
+            )
+            return {
+                "dispatched": True,
+                "task_id": task.id,
+                "runner_id": project.runner_id,
+                "runner_name": target_runner.name,
+            }
+
         if project.id in self.running_projects:
             raise HTTPException(status_code=409, detail="该项目正在巡查中，请稍候")
 
@@ -208,6 +297,7 @@ class ServerRuntime:
             )
             latest = self.state_store.get_latest_run(project_id=project.id)
             return {
+                "dispatched": False,
                 "run": latest,
                 "notified_count": len(outcome.notified_findings),
                 "suppressed_count": outcome.suppressed_count,
@@ -224,6 +314,60 @@ class ServerRuntime:
             raise
         finally:
             self.running_projects.discard(project.id)
+
+    async def ingest_runner_report(
+        self,
+        *,
+        task_id: int,
+        runner_record: RunnerRecord,
+        observations: list[Observation],
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        task = self.runner_store.get_task(task_id)
+        if task is None or task.runner_id != runner_record.id:
+            raise HTTPException(status_code=404, detail="任务不存在或不属于当前 Runner")
+
+        project = self.project_store.get(task.project_id)
+        if project is None or project.plan is None:
+            self.runner_store.complete_task(task_id, status=RunnerTaskStatus.FAILED, error="项目已删除")
+            raise HTTPException(status_code=404, detail="关联项目不存在")
+
+        if error:
+            self.runner_store.complete_task(task_id, status=RunnerTaskStatus.FAILED, error=error)
+            self.project_store.record_execution(
+                project.id,
+                interval_minutes=project.plan.interval_minutes,
+                error=f"Runner({runner_record.name}) 采集失败: {error}",
+            )
+            return {"ok": True, "status": "failed"}
+
+        notifiers = _build_notifiers_from_config(project.notification, self.settings)
+        project_runner = PatrolRunner(
+            collectors=DEFAULT_COLLECTORS,
+            analyzer=self.analyzer,
+            state_store=self.state_store,
+            notifiers=notifiers,
+        )
+        outcome = await project_runner.process_observations(
+            task.patrol_config,
+            observations,
+            dry_run=task.dry_run,
+            notify_on_ok=task.notify_on_ok,
+            project_id=project.id,
+        )
+        self.runner_store.complete_task(task_id, status=RunnerTaskStatus.COMPLETED)
+        self.project_store.record_execution(
+            project.id,
+            interval_minutes=project.plan.interval_minutes,
+            severity=outcome.report.overall_severity.value,
+            error="; ".join(outcome.notification_errors) if outcome.notification_errors else None,
+        )
+        return {
+            "ok": True,
+            "status": "completed",
+            "overall_severity": outcome.report.overall_severity.value,
+            "findings_count": len(outcome.report.findings),
+        }
 
 
 def create_app(
@@ -247,6 +391,11 @@ def create_app(
         totp_issuer=app_settings.totp_issuer,
     )
     project_store = ProjectStore(app_settings.state_db_path)
+    runner_store = RunnerStore(app_settings.state_db_path)
+    plugin_store = PluginStore(
+        app_settings.state_db_path,
+        master_secret=app_settings.internal_api_token or app_settings.admin_password,
+    )
     planner = ProjectPlanner(app_settings, mock_ai=mock_ai)
     notifiers = _build_notifiers(app_settings)
     runner = PatrolRunner(
@@ -266,6 +415,8 @@ def create_app(
         state_store=state_store,
         auth_service=auth_service,
         project_store=project_store,
+        runner_store=runner_store,
+        plugin_store=plugin_store,
         planner=planner,
         runner=runner,
         lock=asyncio.Lock(),
@@ -520,11 +671,16 @@ def create_app(
         project = runtime.project_store.get(project_id)
         if project is None:
             raise HTTPException(status_code=404, detail="项目不存在")
+        if req.update_runner and req.runner_id is not None:
+            if runtime.runner_store.get_runner(req.runner_id) is None:
+                raise HTTPException(status_code=400, detail="指定的 Target Runner 不存在")
         updated = runtime.project_store.save_plan(
             project_id,
             answers=None,
             plan=req.plan,
             notification=req.notification,
+            runner_id=req.runner_id,
+            update_runner=req.update_runner,
             keep_status=project.status in (ProjectStatus.ACTIVE, ProjectStatus.PAUSED),
         )
         assert updated is not None
@@ -598,6 +754,206 @@ def create_app(
         _: UserInfo = Depends(require_user),
     ) -> dict[str, Any]:
         return {"run": runtime.state_store.get_latest_run(project_id=project_id)}
+
+    # === Target Runner Management (Admin) ===
+
+    @app.get("/api/runners")
+    async def api_list_runners(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        runners = runtime.runner_store.list_runners()
+        return {"runners": [r.to_public_dict() for r in runners]}
+
+    @app.post("/api/runners")
+    async def api_create_runner(
+        req: CreateRunnerRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        if not req.name.strip():
+            raise HTTPException(status_code=400, detail="Runner 名称不能为空")
+        created, raw_token = runtime.runner_store.create_runner(
+            name=req.name,
+            description=req.description,
+        )
+        return {"runner": created.to_public_dict(), "token": raw_token}
+
+    @app.delete("/api/runners/{runner_id}")
+    async def api_delete_runner(
+        runner_id: int,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, bool]:
+        deleted = runtime.runner_store.delete_runner(runner_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Runner 不存在")
+        return {"deleted": True}
+
+    # === Target Runner Agent Endpoints (Bearer runner_token auth) ===
+
+    def require_runner(request: Request) -> RunnerRecord:
+        auth_header = request.headers.get("authorization", "")
+        token = ""
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+        runner_rec = runtime.runner_store.authenticate_runner(token)
+        if runner_rec is None:
+            raise HTTPException(status_code=401, detail="无效的 Runner Token")
+        return runner_rec
+
+    @app.post("/api/runner-agent/heartbeat")
+    async def api_runner_heartbeat(
+        req: RunnerHeartbeatRequest,
+        runner_rec: RunnerRecord = Depends(require_runner),
+    ) -> dict[str, Any]:
+        updated = runtime.runner_store.record_heartbeat(
+            runner_rec.id,
+            hostname=req.hostname,
+            version=req.version,
+            capabilities=req.capabilities,
+        )
+        return {"ok": True, "runner": updated.to_public_dict() if updated else None}
+
+    @app.post("/api/runner-agent/poll")
+    async def api_runner_poll(
+        runner_rec: RunnerRecord = Depends(require_runner),
+    ) -> dict[str, Any]:
+        tasks = runtime.runner_store.claim_pending_tasks(runner_rec.id, limit=5)
+        return {"tasks": [t.model_dump(mode="json") for t in tasks]}
+
+    @app.post("/api/runner-agent/tasks/{task_id}/report")
+    async def api_runner_report(
+        task_id: int,
+        req: RunnerReportRequest,
+        runner_rec: RunnerRecord = Depends(require_runner),
+    ) -> dict[str, Any]:
+        return await runtime.ingest_runner_report(
+            task_id=task_id,
+            runner_record=runner_rec,
+            observations=req.observations,
+            error=req.error,
+        )
+
+    # === Plugin Management Endpoints ===
+
+    @app.get("/api/plugins")
+    async def api_list_plugins(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        plugins = runtime.plugin_store.list_plugins()
+        env_status = probe_runtime_env()
+        return {
+            "plugins": [p.model_dump(mode="json") for p in plugins],
+            "runtime_env": env_status.model_dump(mode="json"),
+        }
+
+    @app.post("/api/plugins")
+    async def api_create_plugin(
+        req: CreatePluginRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        if not req.name.strip():
+            raise HTTPException(status_code=400, detail="插件名称不能为空")
+        created = runtime.plugin_store.create_plugin(
+            name=req.name,
+            slug=req.slug,
+            description=req.description,
+            runtime=req.runtime,
+            plugin_md=req.plugin_md,
+            script_code=req.script_code,
+            timeout_seconds=req.timeout_seconds,
+        )
+        return {"plugin": created.model_dump(mode="json")}
+
+    @app.get("/api/plugins/{plugin_id}")
+    async def api_get_plugin(
+        plugin_id: int,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        plugin = runtime.plugin_store.get_plugin(plugin_id)
+        if plugin is None:
+            raise HTTPException(status_code=404, detail="插件不存在")
+        return {"plugin": plugin.model_dump(mode="json")}
+
+    @app.put("/api/plugins/{plugin_id}")
+    async def api_update_plugin(
+        plugin_id: int,
+        req: UpdatePluginRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        updated = runtime.plugin_store.update_plugin(
+            plugin_id,
+            name=req.name,
+            description=req.description,
+            runtime=req.runtime,
+            enabled=req.enabled,
+            plugin_md=req.plugin_md,
+            script_code=req.script_code,
+            timeout_seconds=req.timeout_seconds,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="插件不存在")
+        return {"plugin": updated.model_dump(mode="json")}
+
+    @app.delete("/api/plugins/{plugin_id}")
+    async def api_delete_plugin(
+        plugin_id: int,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, bool]:
+        deleted = runtime.plugin_store.delete_plugin(plugin_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="插件不存在")
+        return {"deleted": True}
+
+    @app.post("/api/plugins/{plugin_id}/secrets")
+    async def api_upsert_plugin_secret(
+        plugin_id: int,
+        req: UpsertPluginSecretRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        if not req.key_name.strip() or not req.value.strip():
+            raise HTTPException(status_code=400, detail="Key 名称与密钥值不能为空")
+        try:
+            updated = runtime.plugin_store.upsert_secret(
+                plugin_id,
+                key_name=req.key_name,
+                value=req.value,
+                is_secret=req.is_secret,
+                description=req.description,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="插件不存在")
+        return {"plugin": updated.model_dump(mode="json")}
+
+    @app.delete("/api/plugins/{plugin_id}/secrets/{key_name}")
+    async def api_delete_plugin_secret(
+        plugin_id: int,
+        key_name: str,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        updated = runtime.plugin_store.delete_secret(plugin_id, key_name)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="插件不存在")
+        return {"plugin": updated.model_dump(mode="json")}
+
+    @app.post("/api/plugins/{plugin_id}/test")
+    async def api_test_plugin(
+        plugin_id: int,
+        req: TestPluginRequest | None = None,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        plugin = runtime.plugin_store.get_plugin(plugin_id)
+        if plugin is None:
+            raise HTTPException(status_code=404, detail="插件不存在")
+        secrets_map = runtime.plugin_store.get_decrypted_secrets(plugin_id)
+        body = req or TestPluginRequest()
+        result = await execute_plugin(
+            plugin,
+            secrets_map=secrets_map,
+            input_payload=body.input_payload,
+        )
+        runtime.plugin_store.record_run(plugin_id, ok=result.ok)
+        refreshed = runtime.plugin_store.get_plugin(plugin_id)
+        return {
+            "result": result.model_dump(mode="json"),
+            "plugin": refreshed.model_dump(mode="json") if refreshed else None,
+        }
 
     # === Legacy Global Patrol Endpoints (兼容保留) ===
 

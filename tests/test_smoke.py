@@ -325,3 +325,198 @@ def test_project_autoloop_wizard_flow(tmp_path: Path) -> None:
         listed = client.get("/api/projects", headers=headers)
         assert len(listed.json()["projects"]) == 1
         assert client.delete(f"/api/projects/{pid}", headers=headers).status_code == 200
+
+
+def test_target_runner_dispatch_and_report_flow(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from inno_scout.config import AppSettings
+    from inno_scout.web import create_app
+
+    settings = AppSettings(
+        state_db_path=tmp_path / "runner_flow.db",
+        internal_api_token="",
+        admin_username="admin",
+        admin_password="pw",
+    )
+    web_app = create_app(
+        config_path=Path("config/targets.example.yaml"),
+        mock_ai=True,
+        enable_scheduler=False,
+        settings=settings,
+    )
+
+    with TestClient(web_app) as client:
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "pw"})
+        admin_headers = {"X-Session-Token": login.json()["session_token"]}
+
+        # 1. 注册一个远程 Target Runner
+        reg = client.post(
+            "/api/runners",
+            json={"name": "prod-vpc-shanghai", "description": "内网 VPC 探针"},
+            headers=admin_headers,
+        )
+        assert reg.status_code == 200
+        runner_id = reg.json()["runner"]["id"]
+        runner_token = reg.json()["token"]
+        assert runner_token.startswith("isr_")
+        runner_headers = {"Authorization": f"Bearer {runner_token}"}
+
+        # 2. Runner 心跳上线
+        hb = client.post(
+            "/api/runner-agent/heartbeat",
+            json={"hostname": "vpc-node-01", "version": "0.1.0", "capabilities": ["http_health"]},
+            headers=runner_headers,
+        )
+        assert hb.status_code == 200
+        assert hb.json()["runner"]["status"] == "online"
+
+        # 3. 创建项目 -> 规划行程 -> 绑定该 Runner
+        pid = client.post(
+            "/api/projects",
+            json={"name": "内网支付巡查", "role": "ops_patrol", "goal": "巡查内网支付接口"},
+            headers=admin_headers,
+        ).json()["project"]["id"]
+        plan_resp = client.post(
+            f"/api/projects/{pid}/plan",
+            json={"answers": {"services": "pay-core|http://10.0.1.12:8080|/health", "interval_minutes": "5"}},
+            headers=admin_headers,
+        )
+        plan = plan_resp.json()["project"]["plan"]
+        bind = client.put(
+            f"/api/projects/{pid}/plan",
+            json={"plan": plan, "runner_id": runner_id, "update_runner": True},
+            headers=admin_headers,
+        )
+        assert bind.status_code == 200
+        assert bind.json()["project"]["runner_id"] == runner_id
+
+        # 4. 触发巡查 -> 控制面入队派发给 Runner
+        dispatch = client.post(f"/api/projects/{pid}/run", json={"dry_run": True}, headers=admin_headers)
+        assert dispatch.status_code == 200
+        assert dispatch.json()["dispatched"] is True
+        task_id = dispatch.json()["task_id"]
+
+        # 5. Runner 拉取任务
+        poll = client.post("/api/runner-agent/poll", headers=runner_headers)
+        assert poll.status_code == 200
+        tasks = poll.json()["tasks"]
+        assert len(tasks) == 1
+        assert tasks[0]["id"] == task_id
+
+        # 6. Runner 上报内网采集到的 Observations -> 控制面 AI 研判入库
+        report = client.post(
+            f"/api/runner-agent/tasks/{task_id}/report",
+            json={
+                "observations": [
+                    {
+                        "service": "pay-core",
+                        "owner": "sre-team",
+                        "category": "health",
+                        "check_name": "http_probe",
+                        "passed": False,
+                        "severity_hint": "critical",
+                        "summary": "内网接口返回 HTTP 502",
+                        "metrics": {"status_code": 502, "latency_ms": 120},
+                        "details": {"url": "http://10.0.1.12:8080/health"},
+                    }
+                ]
+            },
+            headers=runner_headers,
+        )
+        assert report.status_code == 200
+        assert report.json()["overall_severity"] == "critical"
+
+        # 7. 项目最新巡查记录中可查到该次远程 Runner 报告
+        latest = client.get(f"/api/projects/{pid}/runs/latest", headers=admin_headers)
+        assert latest.status_code == 200
+        assert latest.json()["run"]["overall_severity"] == "critical"
+        assert len(latest.json()["run"]["observations"]) == 1
+
+
+def test_plugin_management_env_and_execution(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from inno_scout.config import AppSettings
+    from inno_scout.web import create_app
+
+    settings = AppSettings(
+        state_db_path=tmp_path / "plugins.db",
+        internal_api_token="",
+        admin_username="admin",
+        admin_password="pw",
+    )
+    web_app = create_app(
+        config_path=Path("config/targets.example.yaml"),
+        mock_ai=True,
+        enable_scheduler=False,
+        settings=settings,
+    )
+
+    with TestClient(web_app) as client:
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "pw"})
+        headers = {"X-Session-Token": login.json()["session_token"]}
+
+        # 1. 列表包含默认示例插件与运行环境状态
+        listed = client.get("/api/plugins", headers=headers)
+        assert listed.status_code == 200
+        assert len(listed.json()["plugins"]) >= 2
+        assert listed.json()["runtime_env"]["python_available"] is True
+
+        # 2. 创建自定义 Python 插件
+        created = client.post(
+            "/api/plugins",
+            json={
+                "name": "Echo Env Python",
+                "runtime": "python",
+                "plugin_md": "# Echo Env\nTest plugin",
+                "script_code": (
+                    "import json, os\n"
+                    "inp = json.loads(os.environ.get('PLUGIN_INPUT_JSON', '{}'))\n"
+                    "print(json.dumps({\n"
+                    "  'secret': os.environ.get('MY_API_KEY'),\n"
+                    "  'plain': os.environ.get('TARGET_REGION'),\n"
+                    "  'leaked_admin': os.environ.get('ADMIN_PASSWORD'),\n"
+                    "  'echo': inp.get('ping')\n"
+                    "}))\n"
+                ),
+            },
+            headers=headers,
+        )
+        assert created.status_code == 200
+        pid = created.json()["plugin"]["id"]
+
+        # 3. 写入敏感环境变量（脱敏）和普通环境变量（明文）
+        sec_resp = client.post(
+            f"/api/plugins/{pid}/secrets",
+            json={"key_name": "MY_API_KEY", "value": "sk-secret-value-999", "is_secret": True},
+            headers=headers,
+        )
+        assert sec_resp.status_code == 200
+        plain_resp = client.post(
+            f"/api/plugins/{pid}/secrets",
+            json={"key_name": "TARGET_REGION", "value": "cn-shanghai", "is_secret": False},
+            headers=headers,
+        )
+        assert plain_resp.status_code == 200
+        secrets_by_key = {s["key_name"]: s for s in plain_resp.json()["plugin"]["secrets"]}
+        assert secrets_by_key["MY_API_KEY"]["masked_value"] != "sk-secret-value-999"
+        assert secrets_by_key["MY_API_KEY"]["is_secret"] is True
+        assert secrets_by_key["TARGET_REGION"]["masked_value"] == "cn-shanghai"
+        assert secrets_by_key["TARGET_REGION"]["is_secret"] is False
+
+        # 4. 在线试跑 Python 插件：验证注入了插件环境变量、未泄露主进程密钥
+        run_resp = client.post(
+            f"/api/plugins/{pid}/test",
+            json={"input_payload": {"ping": "pong"}},
+            headers=headers,
+        )
+        assert run_resp.status_code == 200
+        res = run_resp.json()["result"]
+        assert res["ok"] is True
+        assert res["parsed_json"] == {
+            "secret": "sk-secret-value-999",
+            "plain": "cn-shanghai",
+            "leaked_admin": None,
+            "echo": "pong",
+        }

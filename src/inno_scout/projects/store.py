@@ -42,6 +42,7 @@ class ProjectStore:
                     intake_answers_json TEXT NOT NULL DEFAULT '{}',
                     plan_json TEXT,
                     notification_json TEXT NOT NULL DEFAULT '{}',
+                    runner_id INTEGER,
                     last_run_at TEXT,
                     next_run_at TEXT,
                     last_severity TEXT,
@@ -51,6 +52,12 @@ class ProjectStore:
                 )
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(projects)").fetchall()
+            }
+            if "runner_id" not in existing_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN runner_id INTEGER")
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ProjectRecord:
@@ -69,6 +76,7 @@ class ProjectStore:
             intake_answers=answers_raw,
             plan=ProjectPlan.model_validate(plan_raw) if plan_raw else None,
             notification=NotificationConfig.model_validate(notif_raw),
+            runner_id=int(row["runner_id"]) if row["runner_id"] is not None else None,
             last_run_at=datetime.fromisoformat(row["last_run_at"]) if row["last_run_at"] else None,
             next_run_at=datetime.fromisoformat(row["next_run_at"]) if row["next_run_at"] else None,
             last_severity=row["last_severity"],
@@ -147,6 +155,8 @@ class ProjectStore:
         answers: dict[str, Any] | None,
         plan: ProjectPlan,
         notification: NotificationConfig | None = None,
+        runner_id: int | None = None,
+        update_runner: bool = False,
         keep_status: bool = False,
     ) -> ProjectRecord | None:
         current = self.get(project_id)
@@ -160,16 +170,17 @@ class ProjectStore:
         plan_json = plan.model_dump_json()
         notif_json = (notification or current.notification).model_dump_json()
         next_status = current.status.value if keep_status else ProjectStatus.PLANNING.value
+        next_runner_id = runner_id if update_runner else current.runner_id
 
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE projects
                 SET intake_answers_json = ?, plan_json = ?, notification_json = ?,
-                    status = ?, updated_at = ?
+                    runner_id = ?, status = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (answers_json, plan_json, notif_json, next_status, now_iso, project_id),
+                (answers_json, plan_json, notif_json, next_runner_id, next_status, now_iso, project_id),
             )
         return self.get(project_id)
 

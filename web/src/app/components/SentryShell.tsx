@@ -7,6 +7,7 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Compass,
+  Cpu,
   FolderKanban,
   HelpCircle,
   LayoutDashboard,
@@ -16,6 +17,7 @@ import {
   Pause,
   Play,
   Plus,
+  Puzzle,
   Radio,
   Search,
   Settings,
@@ -28,7 +30,14 @@ import type { MessageKey } from "@/i18n/messages";
 import type { ProjectRecord } from "@/types/patrol";
 import { LanguageSwitcher } from "./LanguageSwitcher";
 
-export type RailSection = "projects" | "issues" | "explore" | "dashboards" | "monitors";
+export type RailSection =
+  | "projects"
+  | "runners"
+  | "plugins"
+  | "issues"
+  | "explore"
+  | "dashboards"
+  | "monitors";
 export type IssueView =
   | "feed"
   | "outages"
@@ -66,6 +75,8 @@ interface SentryShellProps {
 
 const RAIL_ITEMS: { id: RailSection; labelKey: MessageKey; fallbackEn: string; fallbackZh: string; icon: typeof ListChecks }[] = [
   { id: "projects", labelKey: "rail.issues", fallbackEn: "Projects", fallbackZh: "项目", icon: FolderKanban },
+  { id: "runners", labelKey: "rail.issues", fallbackEn: "Runners", fallbackZh: "节点", icon: Cpu },
+  { id: "plugins", labelKey: "rail.issues", fallbackEn: "Plugins", fallbackZh: "插件", icon: Puzzle },
   { id: "issues", labelKey: "rail.issues", fallbackEn: "Issues", fallbackZh: "问题", icon: ListChecks },
   { id: "explore", labelKey: "rail.explore", fallbackEn: "Explore", fallbackZh: "探索", icon: Compass },
   { id: "dashboards", labelKey: "rail.dashboards", fallbackEn: "Dashboards", fallbackZh: "看板", icon: LayoutDashboard },
@@ -133,9 +144,17 @@ export function SentryShell({
       ? isZh
         ? "项目管理"
         : "Projects"
-      : activeProject
-        ? activeProject.name
-        : t("rail.issues");
+      : railSection === "runners"
+        ? isZh
+          ? "执行节点"
+          : "Runners"
+        : railSection === "plugins"
+          ? isZh
+            ? "插件管理"
+            : "Plugins"
+          : activeProject
+            ? activeProject.name
+            : t("rail.issues");
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-white text-[#1d1729]">
@@ -156,7 +175,7 @@ export function SentryShell({
               const Icon = item.icon;
               const active = railSection === item.id;
               const label =
-                item.id === "projects"
+                item.id === "projects" || item.id === "runners" || item.id === "plugins"
                   ? isZh
                     ? item.fallbackZh
                     : item.fallbackEn

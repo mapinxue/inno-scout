@@ -13,3 +13,6 @@ build/
 web/node_modules/
 web/.next/
 web/out/
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/

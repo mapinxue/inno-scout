@@ -17,6 +17,8 @@ async function proxy(
   const headers = new Headers();
   const contentType = req.headers.get("content-type");
   if (contentType) headers.set("content-type", contentType);
+  const authorization = req.headers.get("authorization");
+  if (authorization) headers.set("authorization", authorization);
   if (INTERNAL_TOKEN) headers.set("x-internal-token", INTERNAL_TOKEN);
 
   const sessionCookie = req.cookies.get(SESSION_COOKIE)?.value;

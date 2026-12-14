@@ -7,6 +7,7 @@ import {
   Bell,
   CheckCircle2,
   Clock,
+  Cpu,
   Play,
   Save,
   Sparkles,
@@ -16,14 +17,16 @@ import type {
   NotificationConfig,
   ProjectPlan,
   ProjectRecord,
+  RunnerRecord,
 } from "@/types/patrol";
 
 interface ProjectWizardProps {
   project: ProjectRecord;
+  runners: RunnerRecord[];
   onUpdated: (project: ProjectRecord, activated?: boolean) => void;
 }
 
-export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
+export function ProjectWizard({ project, runners, onUpdated }: ProjectWizardProps) {
   const { locale } = useI18n();
   const isZh = locale === "zh";
 
@@ -31,6 +34,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [plan, setPlan] = useState<ProjectPlan | null>(project.plan);
   const [notification, setNotification] = useState<NotificationConfig>(project.notification);
+  const [runnerId, setRunnerId] = useState<number | null>(project.runner_id ?? null);
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(
     project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1,
   );
@@ -51,6 +55,7 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
     setAnswers(nextAnswers);
     setPlan(project.plan);
     setNotification(project.notification);
+    setRunnerId(project.runner_id ?? null);
     setActiveStep(project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1);
     setErrorMsg(null);
     setNotice(null);
@@ -111,7 +116,12 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
       const saveRes = await fetch(`/api/projects/${project.id}/plan`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plan, notification }),
+        body: JSON.stringify({
+          plan,
+          notification,
+          runner_id: runnerId,
+          update_runner: true,
+        }),
       });
       const saveData = await saveRes.json().catch(() => ({}));
       if (!saveRes.ok) throw new Error(saveData.detail || `HTTP ${saveRes.status}`);
@@ -471,7 +481,38 @@ export function ProjectWizard({ project, onUpdated }: ProjectWizardProps) {
             </div>
           </div>
 
-          {/* 链接通知通道 */}
+            {/* 执行节点选择（本地控制面 vs 远程 Target Runner） */}
+            <div className="rounded-md border border-[#e6e4ec] bg-[#faf9fc] p-3.5">
+              <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-[#1d1729]">
+                <Cpu className="h-3.5 w-3.5 text-[#2563eb]" />
+                {isZh ? "执行节点（Target Runner）" : "Execution Target Runner"}
+              </div>
+              <select
+                value={runnerId === null ? "local" : String(runnerId)}
+                onChange={(e) =>
+                  setRunnerId(e.target.value === "local" ? null : Number(e.target.value))
+                }
+                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-1.5 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
+              >
+                <option value="local">
+                  {isZh
+                    ? "本地控制面直连（适用于公网或同网络目标）"
+                    : "Local Control Plane (direct probe)"}
+                </option>
+                {runners.map((r) => (
+                  <option key={r.id} value={String(r.id)}>
+                    {r.name} ({r.status}){r.hostname ? ` · ${r.hostname}` : ""}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-[11px] text-[#6e6580]">
+                {isZh
+                  ? "目标服务在隔离内网/VPC 时，请在左侧「节点 (Runners)」注册并在目标内网运行 Runner，再在此绑定。"
+                  : "For private VPC/cluster targets, register a Runner in the left Runners panel and bind it here."}
+              </p>
+            </div>
+
+            {/* 链接通知通道 */}
           <div className="space-y-3 rounded-md border border-[#e2dfec] bg-white p-5">
             <div className="flex items-center gap-1.5 text-sm font-bold text-[#1d1729]">
               <Bell className="h-4 w-4 text-[#2563eb]" />

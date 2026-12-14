@@ -245,3 +245,46 @@ def list_collectors() -> None:
         doc = (c.__class__.__doc__ or "").strip().splitlines()[0]
         table.add_row(c.name, c.category.value, doc)
     console.print(table)
+
+
+@app.command()
+def runner(
+    server: str = typer.Option(
+        ...,
+        "--server",
+        "-s",
+        envvar="SCOUT_SERVER_URL",
+        help="控制面地址（例如 http://localhost:3000 或 https://scout.company.com）",
+    ),
+    token: str = typer.Option(
+        ...,
+        "--token",
+        "-t",
+        envvar="RUNNER_TOKEN",
+        help="控制面签发的 Runner Token（isr_...）",
+    ),
+    poll_seconds: float = typer.Option(
+        10.0,
+        "--poll-seconds",
+        min=2.0,
+        help="拉取任务与发送心跳的间隔秒数",
+    ),
+    once: bool = typer.Option(
+        False,
+        "--once",
+        help="仅执行一轮心跳与任务拉取后退出",
+    ),
+) -> None:
+    """启动远程 Target Runner（部署于目标内网，单向出网拉取巡查任务并上报观测）。"""
+    from inno_scout.runners import TargetRunnerAgent
+
+    agent = TargetRunnerAgent(
+        server_url=server,
+        token=token,
+        poll_seconds=poll_seconds,
+    )
+    if once:
+        processed = asyncio.run(agent.run_cycle())
+        console.print(f"[green]Runner cycle done[/green]: processed={processed}")
+    else:
+        asyncio.run(agent.run_forever())
