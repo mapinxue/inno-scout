@@ -21,7 +21,6 @@ export default function LoginPage() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
   const [challengeToken, setChallengeToken] = useState("");
   const [code, setCode] = useState("");
   const [loading, setLoading] = useState(false);
@@ -173,16 +172,7 @@ export default function LoginPage() {
                 </div>
               </div>
 
-              <div className="flex items-center justify-between pt-0.5 text-xs">
-                <label className="inline-flex cursor-pointer select-none items-center gap-2 text-[#64748b]">
-                  <input
-                    type="checkbox"
-                    checked={rememberMe}
-                    onChange={(e) => setRememberMe(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-[#cbd5e1] text-[#2563eb]"
-                  />
-                  {isZh ? "保持登录状态" : "Remember Me"}
-                </label>
+              <div className="flex items-center justify-end pt-0.5 text-xs">
                 <span className="inline-flex items-center gap-1 font-medium text-[#2563eb]">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   {isZh ? "支持 TOTP 2FA" : "TOTP 2FA Ready"}
@@ -196,28 +186,6 @@ export default function LoginPage() {
               >
                 {loading ? t("login.submitting") : t("login.submit")}
               </button>
-
-              <div className="relative py-2">
-                <div className="absolute inset-0 flex items-center">
-                  <div className="w-full border-t border-[#f1f5f9]" />
-                </div>
-                <div className="relative flex justify-center text-[11px] text-[#94a3b8]">
-                  <span className="bg-white px-3">
-                    {isZh ? "内网零信任隔离保护" : "Protected by Zero-Trust Isolation"}
-                  </span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5 text-[11.5px] text-[#475569]">
-                <div className="flex items-center justify-center gap-1.5 rounded-lg border border-[#e2e8f0] bg-[#fafbff] py-2">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                  {isZh ? "HttpOnly 安全会话" : "HttpOnly Session"}
-                </div>
-                <div className="flex items-center justify-center gap-1.5 rounded-lg border border-[#e2e8f0] bg-[#fafbff] py-2">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#2563eb]" />
-                  {isZh ? "8080 内网严格隔离" : "Isolated Backend"}
-                </div>
-              </div>
             </form>
           ) : (
             <form onSubmit={handleTotpSubmit} className="space-y-4">
