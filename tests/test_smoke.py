@@ -520,3 +520,93 @@ def test_plugin_management_env_and_execution(tmp_path: Path) -> None:
             "leaked_admin": None,
             "echo": "pong",
         }
+
+
+def test_admin_user_management_and_rbac(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from inno_scout.config import AppSettings
+    from inno_scout.web import create_app
+
+    settings = AppSettings(
+        state_db_path=tmp_path / "rbac.db",
+        internal_api_token="",
+        admin_username="admin",
+        admin_password="admin-password",
+    )
+    web_app = create_app(
+        config_path=Path("config/targets.example.yaml"),
+        mock_ai=True,
+        enable_scheduler=False,
+        settings=settings,
+    )
+
+    with TestClient(web_app) as client:
+        # 1. admin 登录并创建 member 用户 alice
+        admin_login = client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-password"},
+        )
+        assert admin_login.status_code == 200
+        admin_id = admin_login.json()["user"]["id"]
+        admin_headers = {"X-Session-Token": admin_login.json()["session_token"]}
+
+        created = client.post(
+            "/api/users",
+            json={
+                "username": "alice",
+                "display_name": "Alice SRE",
+                "password": "alice-password",
+                "role": "member",
+            },
+            headers=admin_headers,
+        )
+        assert created.status_code == 200
+        alice_id = created.json()["user"]["id"]
+
+        # 2. alice 登录成功，但访问 /api/users 必须被 403 拦截
+        alice_login = client.post(
+            "/api/auth/login",
+            json={"username": "alice", "password": "alice-password"},
+        )
+        assert alice_login.status_code == 200
+        alice_headers = {"X-Session-Token": alice_login.json()["session_token"]}
+        assert client.get("/api/users", headers=alice_headers).status_code == 403
+
+        # 3. admin 停用 alice -> 旧会话立即失效 (401) 且无法重新登录 (403)
+        disable = client.put(
+            f"/api/users/{alice_id}",
+            json={"is_active": False},
+            headers=admin_headers,
+        )
+        assert disable.status_code == 200
+        assert client.get("/api/auth/me", headers=alice_headers).status_code == 401
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"username": "alice", "password": "alice-password"},
+            ).status_code
+            == 403
+        )
+
+        # 4. admin 启用并重置密码 -> 新密码登录成功
+        assert client.put(f"/api/users/{alice_id}", json={"is_active": True}, headers=admin_headers).status_code == 200
+        assert (
+            client.post(
+                f"/api/users/{alice_id}/reset-password",
+                json={"new_password": "new-alice-pw"},
+                headers=admin_headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"username": "alice", "password": "new-alice-pw"},
+            ).status_code
+            == 200
+        )
+
+        # 5. 不能删除自己，可删除 alice
+        assert client.delete(f"/api/users/{admin_id}", headers=admin_headers).status_code == 400
+        assert client.delete(f"/api/users/{alice_id}", headers=admin_headers).status_code == 200

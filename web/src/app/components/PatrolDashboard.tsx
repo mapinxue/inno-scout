@@ -24,9 +24,11 @@ import { ProjectWizard } from "./ProjectWizard";
 import { RunnersView } from "./RunnersView";
 import { SecurityModal } from "./SecurityModal";
 import { IssueView, RailSection, SentryShell } from "./SentryShell";
+import { UsersView } from "./UsersView";
 import type {
   CheckCategory,
   Finding,
+  ManagedUser,
   Observation,
   PluginRecord,
   ProjectRecord,
@@ -157,7 +159,14 @@ export function PatrolDashboard() {
 
   const [railSection, setRailSection] = useState<RailSection>("projects");
   const [issueView, setIssueView] = useState<IssueView>("feed");
-  const [user, setUser] = useState<{ username: string; totp_enabled: boolean } | null>(null);
+  const [user, setUser] = useState<{
+    id: number;
+    username: string;
+    role: string;
+    display_name?: string;
+    totp_enabled: boolean;
+  } | null>(null);
+  const [managedUsers, setManagedUsers] = useState<ManagedUser[]>([]);
   const [analyzerMeta, setAnalyzerMeta] = useState<{ name: string; mock: boolean }>({
     name: "-",
     mock: false,
@@ -238,7 +247,15 @@ export function PatrolDashboard() {
 
       if (meRes.ok) {
         const meData = await meRes.json();
-        setUser(meData.user ?? null);
+        const currentUser = meData.user ?? null;
+        setUser(currentUser);
+        if (currentUser?.role === "admin") {
+          const usersRes = await fetch("/api/users", { cache: "no-store" });
+          if (usersRes.ok) {
+            const usersData = await usersRes.json();
+            setManagedUsers(usersData.users || []);
+          }
+        }
       }
 
       const data = await projRes.json();
@@ -511,6 +528,7 @@ export function PatrolDashboard() {
     if (railSection === "projects") return isZh ? "AI 值守项目" : "AI Agent Projects";
     if (railSection === "runners") return isZh ? "Target Runners（执行节点）" : "Target Runners";
     if (railSection === "plugins") return isZh ? "插件管理（Plugins）" : "Plugins";
+    if (railSection === "users") return isZh ? "用户管理（Users）" : "User Management";
     if (!activeProject) return isZh ? "请选择项目" : "Select a Project";
     if (railSection === "explore") return t("view.exploreTitle");
     if (railSection === "monitors") return t("view.monitorsTitle");
@@ -600,6 +618,7 @@ export function PatrolDashboard() {
           sec !== "projects" &&
           sec !== "runners" &&
           sec !== "plugins" &&
+          sec !== "users" &&
           !activeProject &&
           projects.length > 0
         ) {
@@ -622,6 +641,7 @@ export function PatrolDashboard() {
       onToggleProjectActive={() => void handleToggleProjectActive()}
       onOpenAiSummary={() => setShowAiModal(true)}
       username={user?.username ?? "admin"}
+      isAdmin={user?.role === "admin"}
       totpEnabled={Boolean(user?.totp_enabled)}
       onOpenAccount={() => setShowAccountModal(true)}
       onOpenSettings={() => setShowSettingsModal(true)}
@@ -757,6 +777,15 @@ export function PatrolDashboard() {
         <PluginsView
           plugins={plugins}
           runtimeEnv={runtimeEnv}
+          onRefresh={() => void loadProjects()}
+        />
+      )}
+
+      {/* === 视图 0D: 管理员用户管理系统 === */}
+      {railSection === "users" && user?.role === "admin" && (
+        <UsersView
+          currentUserId={user.id}
+          users={managedUsers}
           onRefresh={() => void loadProjects()}
         />
       )}
@@ -1395,6 +1424,12 @@ export function PatrolDashboard() {
               <div className="flex items-center justify-between rounded-md border border-[#e6e4ec] bg-[#faf9fc] px-3 py-2">
                 <span className="text-[#6e6580]">{t("accountModal.username")}</span>
                 <span className="font-semibold text-[#1d1729]">{user.username}</span>
+              </div>
+              <div className="flex items-center justify-between rounded-md border border-[#e6e4ec] bg-[#faf9fc] px-3 py-2">
+                <span className="text-[#6e6580]">{isZh ? "角色" : "Role"}</span>
+                <span className="rounded bg-[#eff6ff] px-2 py-0.5 font-mono text-[11px] font-semibold uppercase text-[#1e40af]">
+                  {user.role || "member"}
+                </span>
               </div>
               <div className="flex items-center justify-between rounded-md border border-[#e6e4ec] bg-[#faf9fc] px-3 py-2">
                 <span className="text-[#6e6580]">{t("accountModal.2fa")}</span>

@@ -24,6 +24,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   User,
+  Users,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
 import type { MessageKey } from "@/i18n/messages";
@@ -34,6 +35,7 @@ export type RailSection =
   | "projects"
   | "runners"
   | "plugins"
+  | "users"
   | "issues"
   | "explore"
   | "dashboards"
@@ -66,6 +68,7 @@ interface SentryShellProps {
   onToggleProjectActive?: () => void;
   onOpenAiSummary: () => void;
   username: string;
+  isAdmin: boolean;
   totpEnabled: boolean;
   onOpenAccount: () => void;
   onOpenSettings: () => void;
@@ -73,10 +76,11 @@ interface SentryShellProps {
   children: React.ReactNode;
 }
 
-const RAIL_ITEMS: { id: RailSection; labelKey: MessageKey; fallbackEn: string; fallbackZh: string; icon: typeof ListChecks }[] = [
+const RAIL_ITEMS: { id: RailSection; labelKey: MessageKey; fallbackEn: string; fallbackZh: string; icon: typeof ListChecks; adminOnly?: boolean }[] = [
   { id: "projects", labelKey: "rail.issues", fallbackEn: "Projects", fallbackZh: "项目", icon: FolderKanban },
   { id: "runners", labelKey: "rail.issues", fallbackEn: "Runners", fallbackZh: "节点", icon: Cpu },
   { id: "plugins", labelKey: "rail.issues", fallbackEn: "Plugins", fallbackZh: "插件", icon: Puzzle },
+  { id: "users", labelKey: "rail.issues", fallbackEn: "Users", fallbackZh: "用户", icon: Users, adminOnly: true },
   { id: "issues", labelKey: "rail.issues", fallbackEn: "Issues", fallbackZh: "问题", icon: ListChecks },
   { id: "explore", labelKey: "rail.explore", fallbackEn: "Explore", fallbackZh: "探索", icon: Compass },
   { id: "dashboards", labelKey: "rail.dashboards", fallbackEn: "Dashboards", fallbackZh: "看板", icon: LayoutDashboard },
@@ -108,6 +112,7 @@ export function SentryShell({
   onToggleProjectActive,
   onOpenAiSummary,
   username,
+  isAdmin,
   totpEnabled,
   onOpenAccount,
   onOpenSettings,
@@ -152,9 +157,13 @@ export function SentryShell({
           ? isZh
             ? "插件管理"
             : "Plugins"
-          : activeProject
-            ? activeProject.name
-            : t("rail.issues");
+          : railSection === "users"
+            ? isZh
+              ? "用户管理"
+              : "Users"
+            : activeProject
+              ? activeProject.name
+              : t("rail.issues");
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-white text-[#1d1729]">
@@ -171,11 +180,14 @@ export function SentryShell({
           </button>
 
           <nav className="mt-1 flex w-full flex-col items-center gap-1.5 px-1">
-            {RAIL_ITEMS.map((item) => {
+            {RAIL_ITEMS.filter((item) => !item.adminOnly || isAdmin).map((item) => {
               const Icon = item.icon;
               const active = railSection === item.id;
               const label =
-                item.id === "projects" || item.id === "runners" || item.id === "plugins"
+                item.id === "projects" ||
+                item.id === "runners" ||
+                item.id === "plugins" ||
+                item.id === "users"
                   ? isZh
                     ? item.fallbackZh
                     : item.fallbackEn

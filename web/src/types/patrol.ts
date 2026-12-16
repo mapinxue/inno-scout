@@ -220,3 +220,16 @@ export interface PluginExecutionResult {
   parsed_json: Record<string, unknown> | unknown[] | null;
   runtime: PluginRuntime;
 }
+
+export type UserRole = "admin" | "member" | "viewer";
+
+export interface ManagedUser {
+  id: number;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  is_active: boolean;
+  totp_enabled: boolean;
+  locked_until?: string | null;
+  created_at: string;
+}

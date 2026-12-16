@@ -130,6 +130,23 @@ class TestPluginRequest(BaseModel):
     input_payload: dict[str, Any] = Field(default_factory=dict)
 
 
+class CreateUserRequest(BaseModel):
+    username: str
+    password: str
+    role: str = "member"
+    display_name: str = ""
+
+
+class UpdateUserRequest(BaseModel):
+    display_name: str | None = None
+    role: str | None = None
+    is_active: bool | None = None
+
+
+class ResetPasswordRequest(BaseModel):
+    new_password: str
+
+
 def _build_notifiers_from_config(
     notif: NotificationConfig,
     fallback_settings: AppSettings,
@@ -503,6 +520,11 @@ def create_app(
             raise HTTPException(status_code=401, detail="请先登录")
         return user
 
+    def require_admin(user: UserInfo = Depends(require_user)) -> UserInfo:
+        if user.role != "admin":
+            raise HTTPException(status_code=403, detail="仅管理员可执行此操作")
+        return user
+
     @app.get("/")
     async def index() -> dict[str, str]:
         return {
@@ -539,12 +561,81 @@ def create_app(
 
     @app.get("/api/auth/me")
     async def api_me(user: UserInfo = Depends(require_user)) -> dict[str, Any]:
-        return {
-            "user": {
-                "username": user.username,
-                "totp_enabled": user.totp_enabled,
-            }
-        }
+        return {"user": user.to_public_dict()}
+
+    # === Admin User Management Endpoints ===
+
+    @app.get("/api/users")
+    async def api_list_users(_: UserInfo = Depends(require_admin)) -> dict[str, Any]:
+        return {"users": runtime.auth_service.list_users()}
+
+    @app.post("/api/users")
+    async def api_create_user(
+        req: CreateUserRequest,
+        _: UserInfo = Depends(require_admin),
+    ) -> dict[str, Any]:
+        try:
+            created = runtime.auth_service.create_user(
+                username=req.username,
+                password=req.password,
+                role=req.role,
+                display_name=req.display_name,
+            )
+            return {"user": created}
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @app.put("/api/users/{user_id}")
+    async def api_update_user(
+        user_id: int,
+        req: UpdateUserRequest,
+        admin: UserInfo = Depends(require_admin),
+    ) -> dict[str, Any]:
+        try:
+            updated = runtime.auth_service.update_user(
+                user_id,
+                acting_user_id=admin.id,
+                display_name=req.display_name,
+                role=req.role,
+                is_active=req.is_active,
+            )
+            return {"user": updated}
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @app.post("/api/users/{user_id}/reset-password")
+    async def api_reset_user_password(
+        user_id: int,
+        req: ResetPasswordRequest,
+        _: UserInfo = Depends(require_admin),
+    ) -> dict[str, bool]:
+        try:
+            runtime.auth_service.reset_password(user_id, req.new_password)
+            return {"ok": True}
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @app.post("/api/users/{user_id}/reset-2fa")
+    async def api_reset_user_2fa(
+        user_id: int,
+        _: UserInfo = Depends(require_admin),
+    ) -> dict[str, bool]:
+        try:
+            runtime.auth_service.reset_user_2fa(user_id)
+            return {"ok": True}
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @app.delete("/api/users/{user_id}")
+    async def api_delete_user(
+        user_id: int,
+        admin: UserInfo = Depends(require_admin),
+    ) -> dict[str, bool]:
+        try:
+            runtime.auth_service.delete_user(user_id, acting_user_id=admin.id)
+            return {"deleted": True}
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     @app.post("/api/auth/2fa/setup")
     async def api_2fa_setup(user: UserInfo = Depends(require_user)) -> dict[str, str]:

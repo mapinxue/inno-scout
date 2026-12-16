@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pyotp
 import segno
@@ -17,10 +18,11 @@ MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_MINUTES = 15
 CHALLENGE_TTL_MINUTES = 5
 RECOVERY_CODE_COUNT = 8
+VALID_ROLES = ("admin", "member", "viewer")
 
 
 class AuthError(Exception):
-    """认证或 2FA 校验异常。"""
+    """认证、权限或 2FA 校验异常。"""
 
     def __init__(self, message: str, status_code: int = 401) -> None:
         super().__init__(message)
@@ -33,6 +35,19 @@ class UserInfo:
     id: int
     username: str
     totp_enabled: bool
+    role: str = "admin"
+    is_active: bool = True
+    display_name: str = ""
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "username": self.username,
+            "display_name": self.display_name,
+            "role": self.role,
+            "is_active": self.is_active,
+            "totp_enabled": self.totp_enabled,
+        }
 
 
 def _hash_secret(plain: str, salt_hex: str | None = None) -> str:
@@ -59,7 +74,7 @@ def _normalize_code(code: str) -> str:
 
 
 class AuthService:
-    """单管理员认证 + TOTP 2FA + 一次性恢复码 + SQLite 持久化会话。"""
+    """多用户 RBAC 认证 + TOTP 2FA + 一次性恢复码 + SQLite 持久化会话。"""
 
     def __init__(
         self,
@@ -89,6 +104,9 @@ class AuthService:
                 CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     username TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'member',
+                    is_active INTEGER NOT NULL DEFAULT 1,
                     password_hash TEXT NOT NULL,
                     totp_secret TEXT,
                     pending_totp_secret TEXT,
@@ -100,6 +118,18 @@ class AuthService:
                 )
                 """
             )
+            # 兼容旧库自动迁移，确保已有首个用户默认保持 admin 角色
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "display_name" not in existing_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
+            if "role" not in existing_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")
+            if "is_active" not in existing_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -138,11 +168,24 @@ class AuthService:
             if existing is None:
                 conn.execute(
                     """
-                    INSERT INTO users (username, password_hash, created_at)
-                    VALUES (?, ?, ?)
+                    INSERT INTO users (username, display_name, role, is_active, password_hash, created_at)
+                    VALUES (?, ?, 'admin', 1, ?, ?)
                     """,
-                    (clean_user, _hash_secret(password), datetime.now(UTC).isoformat()),
+                    (clean_user, "Administrator", _hash_secret(password), datetime.now(UTC).isoformat()),
                 )
+
+    @staticmethod
+    def _row_to_user_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "username": str(row["username"]),
+            "display_name": str(row["display_name"] or ""),
+            "role": str(row["role"] or "member"),
+            "is_active": bool(row["is_active"]),
+            "totp_enabled": bool(row["totp_enabled"]),
+            "locked_until": row["locked_until"],
+            "created_at": str(row["created_at"]),
+        }
 
     def _check_lockout(self, user_row: sqlite3.Row) -> None:
         locked_until_raw = user_row["locked_until"]
@@ -205,6 +248,9 @@ class AuthService:
             if user is None:
                 raise AuthError("用户名或密码错误", status_code=401)
 
+            if not bool(user["is_active"]):
+                raise AuthError("该账户已被管理员停用", status_code=403)
+
             self._check_lockout(user)
 
             if not _verify_secret(password, user["password_hash"]):
@@ -226,7 +272,10 @@ class AuthService:
                 "requires_2fa": False,
                 "session_token": session_token,
                 "user": {
+                    "id": int(user["id"]),
                     "username": user["username"],
+                    "display_name": user["display_name"] or "",
+                    "role": user["role"] or "member",
                     "totp_enabled": False,
                 },
             }
@@ -240,7 +289,6 @@ class AuthService:
         clean = _normalize_code(code)
         secret = user["totp_secret"] or ""
 
-        # 1. 标准 6 位 TOTP 校验（带防重放）
         if len(clean) == 6 and clean.isdigit() and secret:
             totp = pyotp.TOTP(secret)
             current_step = int(time.time() // totp.interval)
@@ -257,7 +305,6 @@ class AuthService:
                     )
                     return True
 
-        # 2. 一次性恢复码校验（8 位十六进制，允许带短横线）
         if len(clean) == 8:
             rows = conn.execute(
                 "SELECT id, code_hash FROM recovery_codes WHERE user_id = ? AND used_at IS NULL",
@@ -293,6 +340,8 @@ class AuthService:
             ).fetchone()
             if user is None:
                 raise AuthError("用户不存在", status_code=401)
+            if not bool(user["is_active"]):
+                raise AuthError("该账户已被管理员停用", status_code=403)
 
             self._check_lockout(user)
 
@@ -306,7 +355,10 @@ class AuthService:
             return {
                 "session_token": session_token,
                 "user": {
+                    "id": int(user["id"]),
                     "username": user["username"],
+                    "display_name": user["display_name"] or "",
+                    "role": user["role"] or "member",
                     "totp_enabled": True,
                 },
             }
@@ -318,7 +370,7 @@ class AuthService:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT s.expires_at, u.id, u.username, u.totp_enabled
+                SELECT s.expires_at, u.id, u.username, u.display_name, u.role, u.is_active, u.totp_enabled
                 FROM sessions s
                 JOIN users u ON u.id = s.user_id
                 WHERE s.token_hash = ?
@@ -327,12 +379,15 @@ class AuthService:
             ).fetchone()
             if row is None:
                 return None
-            if datetime.fromisoformat(row["expires_at"]) <= datetime.now(UTC):
+            if not bool(row["is_active"]) or datetime.fromisoformat(row["expires_at"]) <= datetime.now(UTC):
                 conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
                 return None
             return UserInfo(
                 id=int(row["id"]),
                 username=str(row["username"]),
+                display_name=str(row["display_name"] or ""),
+                role=str(row["role"] or "member"),
+                is_active=bool(row["is_active"]),
                 totp_enabled=bool(row["totp_enabled"]),
             )
 
@@ -391,11 +446,10 @@ class AuthService:
                 (secret, current_step, user_id),
             )
 
-            # 生成 8 个一次性恢复码
             conn.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
             plain_codes: list[str] = []
             for _ in range(RECOVERY_CODE_COUNT):
-                raw = secrets.token_hex(4).upper()  # 8 位十六进制
+                raw = secrets.token_hex(4).upper()
                 formatted = f"{raw[:4]}-{raw[4:]}"
                 plain_codes.append(formatted)
                 conn.execute(
@@ -425,3 +479,140 @@ class AuthService:
                 (user_id,),
             )
             conn.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
+
+    # === Admin User Management ===
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+        return [self._row_to_user_dict(r) for r in rows]
+
+    def create_user(
+        self,
+        *,
+        username: str,
+        password: str,
+        role: str = "member",
+        display_name: str = "",
+    ) -> dict[str, Any]:
+        clean_user = username.strip()
+        if len(clean_user) < 2:
+            raise AuthError("用户名至少 2 个字符", status_code=400)
+        if len(password) < 6:
+            raise AuthError("密码长度至少 6 位", status_code=400)
+        clean_role = role.strip().lower()
+        if clean_role not in VALID_ROLES:
+            raise AuthError(f"角色必须是 {', '.join(VALID_ROLES)} 之一", status_code=400)
+
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            dup = conn.execute("SELECT id FROM users WHERE username = ?", (clean_user,)).fetchone()
+            if dup is not None:
+                raise AuthError(f"用户名 '{clean_user}' 已存在", status_code=409)
+            cur = conn.execute(
+                """
+                INSERT INTO users (username, display_name, role, is_active, password_hash, created_at)
+                VALUES (?, ?, ?, 1, ?, ?)
+                """,
+                (clean_user, display_name.strip(), clean_role, _hash_secret(password), now_iso),
+            )
+            uid = int(cur.lastrowid or 0)
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+        return self._row_to_user_dict(row)
+
+    def _active_admin_count(self, conn: sqlite3.Connection, exclude_user_id: int | None = None) -> int:
+        if exclude_user_id is not None:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                (exclude_user_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1"
+            ).fetchone()
+        return int(row["cnt"])
+
+    def update_user(
+        self,
+        user_id: int,
+        *,
+        acting_user_id: int,
+        display_name: str | None = None,
+        role: str | None = None,
+        is_active: bool | None = None,
+    ) -> dict[str, Any]:
+        with self._connect() as conn:
+            target = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if target is None:
+                raise AuthError("用户不存在", status_code=404)
+
+            new_role = role.strip().lower() if role is not None else str(target["role"])
+            if new_role not in VALID_ROLES:
+                raise AuthError(f"角色必须是 {', '.join(VALID_ROLES)} 之一", status_code=400)
+
+            new_active = bool(is_active) if is_active is not None else bool(target["is_active"])
+            new_display = display_name.strip() if display_name is not None else str(target["display_name"] or "")
+
+            if user_id == acting_user_id:
+                if not new_active:
+                    raise AuthError("不能停用当前正在登录的管理员账户", status_code=400)
+                if new_role != "admin":
+                    raise AuthError("不能降级当前正在登录的管理员角色", status_code=400)
+
+            if str(target["role"]) == "admin" and (new_role != "admin" or not new_active):
+                if self._active_admin_count(conn, exclude_user_id=user_id) == 0:
+                    raise AuthError("系统必须至少保留一个活跃的管理员账户", status_code=400)
+
+            conn.execute(
+                "UPDATE users SET display_name = ?, role = ?, is_active = ? WHERE id = ?",
+                (new_display, new_role, int(new_active), user_id),
+            )
+            if not new_active:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                conn.execute("DELETE FROM auth_challenges WHERE user_id = ?", (user_id,))
+
+            updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return self._row_to_user_dict(updated)
+
+    def reset_password(self, user_id: int, new_password: str) -> None:
+        if len(new_password) < 6:
+            raise AuthError("新密码长度至少 6 位", status_code=400)
+        with self._connect() as conn:
+            target = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+            if target is None:
+                raise AuthError("用户不存在", status_code=404)
+            conn.execute(
+                "UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?",
+                (_hash_secret(new_password), user_id),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+    def reset_user_2fa(self, user_id: int) -> None:
+        with self._connect() as conn:
+            target = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+            if target is None:
+                raise AuthError("用户不存在", status_code=404)
+            conn.execute(
+                """
+                UPDATE users
+                SET totp_secret = NULL, pending_totp_secret = NULL,
+                    totp_enabled = 0, last_totp_step = 0
+                WHERE id = ?
+                """,
+                (user_id,),
+            )
+            conn.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
+
+    def delete_user(self, user_id: int, *, acting_user_id: int) -> None:
+        if user_id == acting_user_id:
+            raise AuthError("不能删除当前正在登录的账户", status_code=400)
+        with self._connect() as conn:
+            target = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if target is None:
+                raise AuthError("用户不存在", status_code=404)
+            if str(target["role"]) == "admin" and self._active_admin_count(conn, exclude_user_id=user_id) == 0:
+                raise AuthError("系统必须至少保留一个活跃的管理员账户", status_code=400)
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM auth_challenges WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
