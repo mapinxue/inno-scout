@@ -31,6 +31,7 @@ export default defineConfig({
         items: [
           { text: "Target Runner 执行节点", link: "/guide/runners" },
           { text: "插件管理系统 (Py / TS)", link: "/guide/plugins" },
+          { text: "合同审查智能体架构", link: "/guide/contract-review-architecture" },
           { text: "安全隔离与 2FA 认证", link: "/guide/security" },
         ],
       },
