@@ -12,7 +12,7 @@ services:
     environment:
       STATE_DB_PATH: /app/data/scout_state.db
       # 沙箱排队：最多同时执行 CONTRACT_MAX_CONCURRENT 个审查（docker 模式下即最多 X 个沙箱容器）
-      CONTRACT_SANDBOX_VOLUME: "${CONTRACT_SANDBOX_VOLUME:-inno-scout_scout_data}"
+      CONTRACT_SANDBOX_VOLUME: "${CONTRACT_SANDBOX_VOLUME:-}"
       # 若宿主机通过本地代理访问模型网关（如 Clash 127.0.0.1:7890），在 .env 中设置
       # HTTP_PROXY=http://host.docker.internal:7890 / HTTPS_PROXY=http://host.docker.internal:7890 即可；
       # host.docker.internal 已通过 extra_hosts 映射到宿主机

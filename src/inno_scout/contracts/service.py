@@ -206,10 +206,12 @@ class ContractReviewService:
     def _sandbox_env_args(self) -> list[str]:
         args: list[str] = []
         for key in _SANDBOX_ENV_KEYS:
+            if key == "MOCK_AI" and self.mock_ai:
+                continue
             value = os.environ.get(key)
             if value:
                 args += ["-e", f"{key}={value}"]
-        if self.mock_ai and not os.environ.get("MOCK_AI"):
+        if self.mock_ai:
             args += ["-e", "MOCK_AI=true"]
         return args
 

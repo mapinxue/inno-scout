@@ -27,7 +27,8 @@ async function proxy(
   }
 
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
-  const body = hasBody ? await req.text() : undefined;
+  const reqBuf = hasBody ? await req.arrayBuffer() : null;
+  const body = reqBuf && reqBuf.byteLength > 0 ? new Uint8Array(reqBuf) : undefined;
 
   try {
     const upstream = await fetch(targetUrl, {
@@ -37,13 +38,14 @@ async function proxy(
       cache: "no-store",
     });
 
-    const respText = await upstream.text();
+    const respBytes = await upstream.arrayBuffer();
     const isAuthTokenRoute =
       joinedPath === "auth/login" || joinedPath === "auth/verify-2fa";
 
     // 登录 / 2FA 校验成功时：将 session_token 写入 HttpOnly Cookie 并从 JSON 中剥离
     if (isAuthTokenRoute && upstream.ok) {
       try {
+        const respText = new TextDecoder().decode(respBytes);
         const data = JSON.parse(respText) as Record<string, unknown>;
         const sessionToken =
           typeof data.session_token === "string" ? data.session_token : null;
@@ -67,8 +69,12 @@ async function proxy(
     const respHeaders = new Headers();
     const upstreamType = upstream.headers.get("content-type");
     if (upstreamType) respHeaders.set("content-type", upstreamType);
+    const upstreamDisposition = upstream.headers.get("content-disposition");
+    if (upstreamDisposition) respHeaders.set("content-disposition", upstreamDisposition);
+    const upstreamLength = upstream.headers.get("content-length");
+    if (upstreamLength) respHeaders.set("content-length", upstreamLength);
 
-    const res = new NextResponse(respText, {
+    const res = new NextResponse(respBytes, {
       status: upstream.status,
       headers: respHeaders,
     });

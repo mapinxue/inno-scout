@@ -738,3 +738,30 @@ def test_build_docker_sandbox_command(tmp_path: Path) -> None:
     assert cmd[cmd.index("--data-root") + 1] == "/app/data"
     assert cmd[cmd.index("--request") + 1] == "/app/data/contracts/review-0005/sandbox_request.json"
     assert cmd[cmd.index("--result") + 1] == "/app/data/contracts/review-0005/sandbox_result.json"
+
+
+def test_docker_sandbox_env_overrides_mock_ai_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inno_scout.config import AppSettings
+    from inno_scout.contracts.service import ContractReviewService
+    from inno_scout.contracts.store import ContractStore
+
+    monkeypatch.setenv("MOCK_AI", "false")
+    settings = AppSettings(
+        state_db_path=tmp_path / "s.db",
+        llm_api_key="",
+        mock_ai=True,
+        contract_sandbox_volume="inno-scout_scout_data",
+        contract_sandbox_mode="process",
+    )
+    svc = ContractReviewService(settings, ContractStore(settings.state_db_path), mock_ai=True)
+    cmd = svc.build_docker_sandbox_command(
+        review_id=7,
+        request_rel="contracts/review-0007/sandbox_request.json",
+        result_rel="contracts/review-0007/sandbox_result.json",
+        container_name="inno-scout-sbx-7-abcd1234",
+    )
+    env_values = [cmd[i + 1] for i, item in enumerate(cmd) if item == "-e"]
+    assert "MOCK_AI=true" in env_values
+    assert "MOCK_AI=false" not in env_values
