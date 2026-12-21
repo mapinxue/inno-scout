@@ -27,15 +27,19 @@ src/inno_scout/
     ├── playbook.py                   # 默认企业 Playbook（22 条规则）+ Markdown 渲染 + 检索
     ├── report.py                     # Markdown 报告渲染 + Word 批注回写 export_annotated_docx
     ├── store.py                      # ContractStore：SQLite 记录/审计日志/文件制品
-    ├── service.py                    # ContractReviewService：解析→Runtime→校验→交付物→回调
+    ├── pipeline.py                   # compute_review：解析→Runtime→锚点校验→ReviewReport（控制面与沙箱共用）
+    ├── service.py                    # ContractReviewService：建单 / 队列执行 / 沙箱编排 / 落库 → 交付物 → 回调
+    ├── scheduler.py                  # ReviewScheduler：FIFO 队列 + X 个沙箱槽位 worker
+    ├── sandbox_job.py                # run_sandbox_job：一次性沙箱容器内的计算入口（CLI contract-sandbox）
     └── runtime/
         ├── base.py                   # BaseContractRuntime 抽象 + ContractReviewRequest / RuntimeOutcome
         ├── builtin.py                # 路线 A：分诊 → 3 专家并行 → 仲裁；5 个合同工具；规则引擎兜底
-        └── external.py               # 路线 B：沙箱工作区 + CLI 引擎 + 结构化输出回收
+        └── external.py               # 路线 B：临时工作区 + CLI 引擎 + 结构化输出回收
 
-web/src/app/components/ContractsView.tsx   # 「合同审查」工作台（上传 / 记录 / 风险清单 / 下载）
+src/inno_scout/cli.py                       # CLI 子命令 contract-sandbox（沙箱容器入口）
+web/src/app/components/ContractsView.tsx   # 「合同审查」工作台（上传 / 队列状态 / 记录 / 风险清单 / 下载）
 web/src/types/contracts.ts                  # 前端类型
-tests/test_contracts.py                     # 20+ 项单测与端到端（含 FastAPI TestClient）
+tests/test_contracts.py                     # 18 项单测与端到端（含 FastAPI TestClient、调度队列与沙箱）
 ```
 
 ## 三、端到端数据流
@@ -45,16 +49,28 @@ POST /api/contracts/reviews (base64)  ──▶ ContractReviewService.create_rev
                                             ├─ 校验大小 / runtime
                                             ├─ sha256 + 落盘 .data/contracts/review-0001/original.docx
                                             └─ contract_reviews 记录 (status=pending) + audit: uploaded
-                                         ContractReviewService.start_review() → asyncio 后台任务
+                                         ReviewScheduler.enqueue(review_id) → status=queued，返回 queue_position
+                                            （响应里的 review 仍是 create_review 时的 pending 快照）
                                             │
-                                            ├─ 1. parse_contract()                → ContractIndex（P-xxx 段落 / T-xxx 表格 / C-xxx 章节）
-                                            ├─ 2. runtime.review()                → RuntimeOutcome（候选 RiskItem[]）
-                                            ├─ 3. validate_risks()                → 确定性锚点校验（不通过 → rejected_risks）
-                                            ├─ 4. assign_risk_ids() + OverallRisk → R-001... + 等级
-                                            ├─ 5. save_report()                   → report_json / 计数 / cost_usd / completed_at
-                                            ├─ 6. 交付物：report.md + report.json + annotated.docx（Word 批注）
-                                            ├─ 7. 每一步写 contract_audit_log（uploaded / parsed / runtime_completed / anchors_validated / docx_annotated / completed）
-                                            └─ 8. 若配置 callback_url → 回调外部审批流
+                                            ▼  X 个 worker（槽位 sandbox-1 … sandbox-X）FIFO 取任务
+                                         ContractReviewService.run_review(review_id, slot=slot)
+                                            ├─ audit: runtime_started（含 runtime / slot）
+                                            ├─ docker 后端：写 sandbox_request.json → 启动一次性沙箱容器
+                                            │    └─ 容器内 inno-scout contract-sandbox → compute_review()
+                                            │       → audit: sandbox_container（容器名/镜像/exit_code/耗时）
+                                            ├─ process 后端：控制面进程内直接 compute_review()
+                                            ├─ compute_review()（contracts/pipeline.py）
+                                            │    ├─ 1. parse_contract()      → ContractIndex（P-xxx / T-xxx / C-xxx）
+                                            │    ├─ 2. runtime.review()      → RuntimeOutcome（候选 RiskItem[]）
+                                            │    ├─ 3. validate_risks()      → 确定性锚点校验（不通过 → rejected_risks）
+                                            │    └─ 4. assign_risk_ids() + OverallRisk → R-001... + 等级
+                                            ├─ 5. 落库与交付物：save_report() / index.json / report.md / report.json
+                                            │    └─ .docx 原件：export_annotated_docx() → annotated.docx
+                                            ├─ 6. 审计事件写入 contract_audit_log
+                                            │    （uploaded / queued / runtime_started / [sandbox_container] /
+                                            │      parsed / runtime_completed / anchors_validated /
+                                            │      docx_annotated / completed；失败写 failed）
+                                            └─ 7. 若配置 callback_url → 回调外部审批流
 ```
 
 ## 四、路线 A：内置 PydanticAI 多专家 Runtime
@@ -84,7 +100,7 @@ POST /api/contracts/reviews (base64)  ──▶ ContractReviewService.create_rev
 
 | 引擎 | 无头命令（要点） | 结构化输出回收 |
 | :--- | :--- | :--- |
-| Codex CLI | `codex exec --json --skip-git-repo-check -s read-only -C <workdir> -o <last.json> [ -m <model> ] <prompt>`；prompt 末尾附 JSON Schema 契约（**默认不传 `--output-schema`**，原因见实测记录；仅 `CodexEngine(use_output_schema=True)` 时才加回） | `-o` 写出的最终消息 JSON（解析前剥离 code fence / 前后说明文字）+ JSONL 事件（`thread.started` / `turn.completed` / usage） |
+| Codex CLI | `codex exec --json --skip-git-repo-check -s read-only -C <workdir> -o <last.json> [ -m <model> ] <prompt>`；prompt 末尾附 JSON Schema 契约（**默认不传 `--output-schema`**，原因见实测记录；仅 `CodexEngine(use_output_schema=True)` 时才加回，schema 文件写入 `<workdir>/.inno-scout/output_schema.json`） | `-o` 写出的最终消息 JSON（默认 `<workdir>/.inno-scout/last_message.json`；解析前剥离 code fence / 前后说明文字）+ JSONL 事件（`thread.started` / `turn.completed` / usage） |
 | Claude Code | `claude -p <prompt> --bare --output-format json --json-schema <schema-json> [ --model <model> ]`（cwd = workdir） | stdout JSON 的 `structured_output` + `session_id` + `total_cost_usd` + `usage` + `modelUsage` |
 
 **无头适配层（`engines/`）已处理的坑（均来自真机实测）**：
@@ -142,6 +158,8 @@ POST /api/contracts/reviews (base64)  ──▶ ContractReviewService.create_rev
   report.json     # ReviewReport 完整 JSON
   report.md       # Markdown 审查报告
   annotated.docx  # 带 Word 批注的副本（仅 .docx 原件；python-docx add_comment 写真实 w:comment）
+  # docker 沙箱模式下还会留下一次性容器的输入/输出文件（供审计回溯）：
+  sandbox_request.json / sandbox_result.json
 ```
 
 SQLite 表：`contract_reviews`（记录、计数、等级、耗时、成本、report_json）、`contract_audit_log`（每次流转的审计事件）。
@@ -152,16 +170,17 @@ SQLite 表：`contract_reviews`（记录、计数、等级、耗时、成本、r
 | :--- | :--- | :--- |
 | GET | `/api/contracts/runtimes` | 运行时清单 + CLI 探测（available / version / detail） |
 | GET | `/api/contracts/playbook` | 默认 Playbook 规则 |
+| GET | `/api/contracts/queue` | 沙箱队列状态：`{queue: {max_concurrency, running:[{review_id, slot}], queued:[ids], idle_slots}, sandbox: {mode, backend, max_concurrency, volume, image}}` |
 | GET | `/api/contracts/reviews?limit=50` | 审查记录列表 |
-| POST | `/api/contracts/reviews` | 发起审查：`{title, filename, content_base64, runtime: "builtin"\|"codex"\|"claude_code", project_id?, callback_url?}` |
+| POST | `/api/contracts/reviews` | 发起审查：`{title, filename, content_base64, runtime: "builtin"\|"codex"\|"claude_code", project_id?, callback_url?}`，返回 `{review, queue_position}` |
 | GET | `/api/contracts/reviews/{id}` | 详情：`{review, report, audit}`（前端轮询直到 completed/failed） |
 | GET | `/api/contracts/reviews/{id}/report.md` | Markdown 报告（text/markdown） |
 | GET | `/api/contracts/reviews/{id}/annotated.docx` | 批注版 Word（二进制，直连后端时可用） |
 | GET | `/api/contracts/reviews/{id}/annotated.json` | 批注版 Word 的 base64 JSON（**前端下载走这个**：Next 代理按文本透传，二进制会被破坏） |
 | DELETE | `/api/contracts/reviews/{id}` | 删除记录与制品 |
-| POST | `/api/contracts/webhook/reviews` | 外部审批流触发（`Authorization: Bearer <CONTRACT_WEBHOOK_TOKEN>`；该路径豁免 `x-internal-token` 校验，由 Bearer 独立鉴权；请求体同创建接口，`content` 可直接传文本） |
+| POST | `/api/contracts/webhook/reviews` | 外部审批流触发（`Authorization: Bearer <CONTRACT_WEBHOOK_TOKEN>`；该路径豁免 `x-internal-token` 校验，由 Bearer 独立鉴权；未配置 Token 返回 403，Token 错误返回 401；请求体同创建接口，`content` 可直接传文本，返回 `{review, queue_position}`） |
 
-完成回调（可选）：创建时传 `callback_url`，审查完成后 POST `{event: "contract_review.completed", review_id, title, overall_risk, summary, risks[]}`，携带 `Bearer <CONTRACT_WEBHOOK_TOKEN>`；失败/成功均写审计日志（`callback_sent` / `callback_failed`）。
+完成回调（可选）：创建时传 `callback_url`，审查完成后 POST `{event: "contract_review.completed", review_id, title, filename, runtime, overall_risk, summary, risks[]}`，配置了 `CONTRACT_WEBHOOK_TOKEN` 时携带 `Bearer <CONTRACT_WEBHOOK_TOKEN>`；成功/失败均写审计日志（`callback_sent` / `callback_failed`）。
 
 ## 九、Docker 部署（依赖全部走国内源）
 
@@ -178,8 +197,9 @@ SQLite 表：`contract_reviews`（记录、计数、等级、耗时、成本、r
 
 - 新增构建阶段 `agent_cli`（基于 node 镜像）：`npm install -g @openai/codex @anthropic-ai/claude-code`，并**显式补装 Codex 平台二进制别名包**：
   `npm install -g "@openai/codex-<platform>@npm:@openai/codex@<version>-<platform>"`（npm 全局安装漏装了这个 optional alias，缺了会报 `Missing optional dependency @openai/codex-linux-x64`）；
+- 新增构建阶段 `docker_cli`（`docker.1ms.run/library/docker:27-cli`）：只拷贝 `/usr/local/bin/docker` 到 runtime 镜像，供控制面通过挂载的 `docker.sock` 拉起一次性沙箱容器；
 - runtime 阶段 `COPY --from=agent_cli /usr/local/lib/node_modules /usr/local/lib/node_modules`，然后**用 `ln -sf` 建 `/usr/local/bin/codex` → `@openai/codex/bin/codex.js`、`/usr/local/bin/claude` → `@anthropic-ai/claude-code/bin/claude.exe`**：`COPY --from` 会把符号链接解引用成普通文件，codex 入口脚本要靠自身路径反查 package root 找平台包，拷贝会破坏解析；
-- `docker-compose.yml` 为 scout 增加 `extra_hosts: host.docker.internal:host-gateway`（容器内访问宿主机模型网关，如 `http://host.docker.internal:15721/v1`）；
+- `docker-compose.yml` 为 scout 增加 `extra_hosts: host.docker.internal:host-gateway`（容器内访问宿主机模型网关，如 `http://host.docker.internal:15721/v1`），并挂载 `/var/run/docker.sock`、`group_add: ["0"]`、注入 `CONTRACT_SANDBOX_VOLUME: "${CONTRACT_SANDBOX_VOLUME:-inno-scout_scout_data}"`（沙箱容器编排，详见第十二节）；
 - 已实测：`docker compose build scout` 成功；容器内 `codex --version` → `codex-cli 0.179.0`，`claude --version` → `2.1.353 (Claude Code)`，`node --version` → v22.24.0。
 
 **容器内端到端验证（已实测）**：
@@ -197,9 +217,9 @@ SQLite 表：`contract_reviews`（记录、计数、等级、耗时、成本、r
 
 ## 十、测试
 
-`uv run pytest -q` → 22 passed（原 9 + 新增 13）；`uv run ruff check src tests` 全绿；`web` 下 `npx tsc --noEmit` 与 `npm run build` 通过。
+`uv run pytest -q` → 27 passed（`tests/test_smoke.py` 9 + `tests/test_contracts.py` 18）；`uv run ruff check src tests` 全绿；`web` 下 `npx tsc --noEmit` 与 `npm run build` 通过。
 
-新增测试（`tests/test_contracts.py`）覆盖：docx/text 解析与锚点编号一致性、空白容错定位、幻觉锚点剔除、规则引擎 → 报告渲染、Word 批注（`word/comments.xml`）、Codex JSONL / Claude JSON 解析与命令拼装、stub 引擎端到端（含沙箱文件断言）、失败路径、FastAPI 全流程（含 webhook 鉴权与内部 Token 豁免）。
+新增测试（`tests/test_contracts.py`）覆盖：docx/text 解析与锚点编号一致性、空白容错定位、幻觉锚点剔除、规则引擎 → 报告渲染、Word 批注（`word/comments.xml`）、Codex JSONL / Claude JSON 解析与命令拼装、stub 引擎端到端（含沙箱文件断言）、失败路径、FastAPI 全流程（含 webhook 鉴权与内部 Token 豁免），以及调度队列并发上限 + FIFO、重启恢复、`run_sandbox_job`、docker 命令拼装。
 
 ## 十一、已知限制与下一步
 
@@ -217,9 +237,11 @@ SQLite 表：`contract_reviews`（记录、计数、等级、耗时、成本、r
 ### 1. 状态机与队列
 
 ```text
-POST /api/contracts/reviews  →  pending  →  queued（入队，返回 queue_position）
-                                            →  running（被某个槽位 sandbox-k 领走）
-                                            →  completed / failed
+POST /api/contracts/reviews  →  pending（create_review 落库）
+                              →  queued（scheduler.enqueue 入队，HTTP 响应返回 queue_position；
+                                 响应里的 review 仍是创建时的 pending 快照）
+                              →  running（被某个槽位 sandbox-k 领走）
+                              →  completed / failed
 ```
 
 - `ReviewScheduler`（`contracts/scheduler.py`）：一个 `asyncio.Queue` + **X 个 worker 协程**（槽位 `sandbox-1 … sandbox-X`）。worker 从队列 FIFO 取任务 → 调用 `ContractReviewService.run_review(review_id, slot="sandbox-k")` → 完成后继续取下一个，实现"槽位轮转"；
@@ -239,14 +261,15 @@ docker run --rm --name inno-scout-sbx-<review_id>-<rand> \
   --label inno-scout.sandbox=true --label inno-scout.review-id=<id> \
   --add-host host.docker.internal:host-gateway \
   -v <CONTRACT_SANDBOX_VOLUME>:/app/data \
-  [-e LLM_*/ANTHROPIC_*/HTTP(S)_PROXY/MOCK_AI/CONTRACT_*_MODEL ...] \
+  [-e KEY=VALUE ...]   # 透传白名单，见下方说明 \
   [--memory <CONTRACT_SANDBOX_MEMORY>] [--cpus <CONTRACT_SANDBOX_CPUS>] \
   <CONTRACT_SANDBOX_IMAGE> contract-sandbox --data-root /app/data \
     --request /app/data/contracts/review-0001/sandbox_request.json \
     --result  /app/data/contracts/review-0001/sandbox_result.json
 ```
 
-- 沙箱容器内执行 `inno-scout contract-sandbox`：读 `sandbox_request.json` → 读共享卷上的原件 → `compute_review()`（解析 → Runtime 审查 → 确定性锚点校验 → `ReviewReport`）→ 写 `sandbox_result.json`（`{ok, report, index, audit}`）；
+- 沙箱容器内执行 `inno-scout contract-sandbox`（CLI 子命令定义在 `src/inno_scout/cli.py`，参数 `--request` / `--result` / `--data-root`，默认 `--data-root /app/data`）：读 `sandbox_request.json` → 读共享卷上的原件 → `compute_review()`（解析 → Runtime 审查 → 确定性锚点校验 → `ReviewReport`）→ 写 `sandbox_result.json`（`{ok, report, index, audit}`）；
+- 透传给沙箱容器的环境变量白名单（`service.py` `_SANDBOX_ENV_KEYS`，仅对非空值注入）：`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_TIMEOUT_SECONDS`、`MOCK_AI`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_API_KEY`、`ANTHROPIC_MODEL`、`HTTP_PROXY`、`HTTPS_PROXY`、`http_proxy`、`https_proxy`、`NO_PROXY`、`no_proxy`、`CONTRACT_CODEX_MODEL`、`CONTRACT_CLAUDE_MODEL`、`CONTRACT_ENGINE_TIMEOUT_SECONDS`；若服务以 `--mock-ai` 启动且进程环境未设置 `MOCK_AI`，额外补 `-e MOCK_AI=true`；
 - 控制面回收结果后照常落库 / 生成 `report.md`、`report.json`、`annotated.docx`、`index.json` 并触发回调；沙箱容器 `--rm` 自动销毁；
 - 超时（`CONTRACT_SANDBOX_TIMEOUT_SECONDS`，默认 900s）→ 杀 docker run 客户端并 `docker rm -f` 残留容器；
 - **进程内模式**（`process` 或 docker 不可用时的 auto 兜底）：同一个队列 / 同一 X 上限，只是 `compute_review()` 直接在 scout 进程里跑，不启容器。
@@ -271,7 +294,7 @@ docker run --rm --name inno-scout-sbx-<review_id>-<rand> \
 - **X=2，N=6**（docker 模式，`MOCK_AI=true` 规则引擎）：6 个任务全部在独立沙箱容器完成；采样 38 次队列快照，`max_observed_running=2`、`max_observed_queued=4`；槽位只出现 `sandbox-1/sandbox-2`；审计时间区间重叠计算最大并发=2；`queue_position` 序列 `[1,1,1,2,3,4]`（worker 即时取走任务，位置实时变化属正常）；单个沙箱容器耗时约 1.7–1.9s。
 - **X=3，N=6**：`max_observed_running=3`，槽位 `sandbox-1..3`，全部 completed。
 - **真模型**：`runtime=claude_code` 在沙箱容器 `inno-scout-sbx-1-*` 中完成审查（53.3s，15 条风险，15/15 锚点通过，`claude-opus-5-5`），审计链 `uploaded → queued → runtime_started → sandbox_container → parsed → runtime_completed → anchors_validated → completed`。
-- 单测：`tests/test_contracts.py` 新增 4 项（并发上限+FIFO、重启恢复、`run_sandbox_job`、docker 命令拼装），总计 27 passed。
+- 单测：`tests/test_contracts.py` 新增 4 项（并发上限+FIFO、重启恢复、`run_sandbox_job`、docker 命令拼装，并更新 API 全流程用例断言 queue），总计 27 passed（`tests/test_contracts.py` 18 项 + `tests/test_smoke.py` 9 项）。
 
 ### 5. 已知限制
 

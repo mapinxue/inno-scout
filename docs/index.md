@@ -4,7 +4,7 @@ layout: home
 hero:
   name: "inno-scout"
   text: "无人值守 AI Agent 运维巡查平台"
-  tagline: "Control Plane + Target Runner + Plugins + PydanticAI — 像雇佣一名 24/7 值守员工一样管理内部服务的健康与安全。"
+  tagline: "Control Plane + Target Runner + Plugins + Contract Review + PydanticAI — 像雇佣一名 24/7 值守员工一样管理内部服务的健康与安全。"
   actions:
     - theme: brand
       text: 快速开始
@@ -27,6 +27,8 @@ features:
     details: 原生 Agent + output_type 强类型结构化校验与自动重试，支持 Tool Calling，兼容 DeepSeek、OpenAI、豆包等任意 OpenAI 协议模型。
   - title: 纵深安全与 TOTP 2FA
     details: 8080 后端端口绝对不对外暴露；管理员登录采用 PBKDF2-SHA256、HttpOnly Cookie、防爆破锁定与标准 TOTP 扫码 2FA + 一次性恢复码。
+  - title: 合同审查智能体
+    details: 上传 .docx / .pdf / 文本合同，确定性解析段落锚点；内置 PydanticAI 多专家 Agent 或 Codex / Claude Code CLI 引擎审查，输出经锚点校验的 Markdown 报告与带批注 Word 文档；内置 FIFO 沙箱队列，最多 X 个 Docker 沙箱容器并发轮转（默认 2）。
   - title: 现代控制台与自动 i18n
     details: 纯白蓝系 Sentry 风格三栏界面，内置 Issue Stream、Sparkline 趋势图、AI 修复建议抽屉及中/英自动语言切换。
 ---

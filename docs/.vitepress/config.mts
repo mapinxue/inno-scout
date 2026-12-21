@@ -14,6 +14,7 @@ export default defineConfig({
       { text: "首页", link: "/" },
       { text: "快速开始", link: "/guide/getting-started" },
       { text: "系统架构", link: "/guide/architecture" },
+      { text: "合同审查", link: "/guide/contract-review-architecture" },
       { text: "Target Runner", link: "/guide/runners" },
       { text: "插件管理", link: "/guide/plugins" },
       { text: "安全设计", link: "/guide/security" },
