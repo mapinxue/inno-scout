@@ -21,6 +21,7 @@ from inno_scout.config import AppSettings, PatrolConfig, load_patrol_config
 from inno_scout.contracts import ContractStore, default_playbook
 from inno_scout.contracts.scheduler import ReviewScheduler
 from inno_scout.contracts.service import ContractReviewService, decode_base64_content
+from inno_scout.knowledge import KnowledgeExtractor, KnowledgeStore
 from inno_scout.models import Observation
 from inno_scout.notifiers import BaseNotifier, FeishuNotifier, WebhookNotifier
 from inno_scout.plugins import (
@@ -54,6 +55,7 @@ class ContractReviewCreateRequest(BaseModel):
     runtime: str = "builtin"
     project_id: int | None = None
     callback_url: str = ""
+    knowledge_mounts: list[str] = Field(default_factory=list)
 
 
 class ContractWebhookReviewRequest(BaseModel):
@@ -64,6 +66,51 @@ class ContractWebhookReviewRequest(BaseModel):
     runtime: str = "builtin"
     project_id: int | None = None
     callback_url: str = ""
+    knowledge_mounts: list[str] = Field(default_factory=list)
+
+
+class KnowledgeFolderRequest(BaseModel):
+    path: str
+
+
+class KnowledgeFolderRenameRequest(BaseModel):
+    old_path: str
+    new_path: str
+
+
+class KnowledgeSaveNoteRequest(BaseModel):
+    path: str
+    content: str = ""
+    new_path: str | None = None
+
+
+class KnowledgeExtractRequest(BaseModel):
+    filename: str = ""
+    content_base64: str = ""
+    raw_text: str = ""
+    folder: str = ""
+    hint: str = ""
+    use_ai: bool = True
+    target_name: str = ""
+
+
+class KnowledgeRefineRequest(BaseModel):
+    path: str
+    hint: str = ""
+
+
+class KnowledgePreviewContextRequest(BaseModel):
+    mounts: list[str] = Field(default_factory=list)
+
+
+def _knowledge_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, FileExistsError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
 
 
 class LoginRequest(BaseModel):
@@ -89,6 +136,13 @@ class CreateProjectRequest(BaseModel):
     name: str
     role: str = "ops_patrol"
     goal: str = ""
+    knowledge_mounts: list[str] = Field(default_factory=list)
+
+
+class UpdateProjectRequest(BaseModel):
+    name: str | None = None
+    goal: str | None = None
+    knowledge_mounts: list[str] | None = None
 
 
 class IntakeGenerateRequest(BaseModel):
@@ -102,6 +156,7 @@ class PlanGenerateRequest(BaseModel):
 class PlanUpdateRequest(BaseModel):
     plan: ProjectPlan
     notification: NotificationConfig | None = None
+    knowledge_mounts: list[str] | None = None
     runner_id: int | None = None
     update_runner: bool = False
 
@@ -219,6 +274,8 @@ class ServerRuntime:
     contract_store: ContractStore
     contract_service: ContractReviewService
     contract_scheduler: ReviewScheduler
+    knowledge_store: KnowledgeStore
+    knowledge_extractor: KnowledgeExtractor
     planner: ProjectPlanner
     runner: PatrolRunner
     lock: asyncio.Lock
@@ -226,6 +283,15 @@ class ServerRuntime:
     is_running: bool = False
     last_error: str | None = None
     next_run_at: datetime | None = None
+
+    def resolve_knowledge_context(self, mounts: list[str]) -> str:
+        """把项目 / 任务挂载的知识库路径解析为 Markdown 上下文（失败时优雅降级为空）。"""
+        if not mounts:
+            return ""
+        try:
+            return self.knowledge_store.resolve_mounts(mounts).context_markdown
+        except Exception:  # noqa: BLE001
+            return ""
 
     def load_config_safe(self) -> PatrolConfig | None:
         try:
@@ -326,11 +392,13 @@ class ServerRuntime:
                 notifiers=notifiers,
             )
             effective_dry_run = self.dry_run if dry_run is None else dry_run
+            knowledge_context = self.resolve_knowledge_context(project.knowledge_mounts)
             outcome = await project_runner.run_once(
                 patrol_config,
                 dry_run=effective_dry_run,
                 notify_on_ok=notify_on_ok,
                 project_id=project.id,
+                extra_context=knowledge_context,
             )
             self.project_store.record_execution(
                 project.id,
@@ -391,12 +459,14 @@ class ServerRuntime:
             state_store=self.state_store,
             notifiers=notifiers,
         )
+        knowledge_context = self.resolve_knowledge_context(project.knowledge_mounts)
         outcome = await project_runner.process_observations(
             task.patrol_config,
             observations,
             dry_run=task.dry_run,
             notify_on_ok=task.notify_on_ok,
             project_id=project.id,
+            extra_context=knowledge_context,
         )
         self.runner_store.complete_task(task_id, status=RunnerTaskStatus.COMPLETED)
         self.project_store.record_execution(
@@ -443,6 +513,8 @@ def create_app(
     notifiers = _build_notifiers(app_settings)
     contract_store = ContractStore(app_settings.state_db_path)
     contract_service = ContractReviewService(app_settings, contract_store, mock_ai=mock_ai)
+    knowledge_store = KnowledgeStore(app_settings.state_db_path.parent / "knowledge")
+    knowledge_extractor = KnowledgeExtractor(app_settings, mock_ai=mock_ai)
     contract_scheduler = ReviewScheduler(
         contract_service, max_concurrency=app_settings.contract_max_concurrent
     )
@@ -468,6 +540,8 @@ def create_app(
         contract_store=contract_store,
         contract_service=contract_service,
         contract_scheduler=contract_scheduler,
+        knowledge_store=knowledge_store,
+        knowledge_extractor=knowledge_extractor,
         planner=planner,
         runner=runner,
         lock=asyncio.Lock(),
@@ -534,7 +608,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=allowed_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT", "DELETE"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Content-Type"],
     )
 
@@ -729,8 +803,33 @@ def create_app(
     ) -> dict[str, Any]:
         if not req.name.strip():
             raise HTTPException(status_code=400, detail="项目名称不能为空")
-        created = runtime.project_store.create(name=req.name, role=req.role, goal=req.goal)
+        created = runtime.project_store.create(
+            name=req.name,
+            role=req.role,
+            goal=req.goal,
+            knowledge_mounts=req.knowledge_mounts,
+        )
         return {"project": _serialize_project(created)}
+
+    @app.put("/api/projects/{project_id}")
+    async def api_update_project(
+        project_id: int,
+        req: UpdateProjectRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        project = runtime.project_store.get(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if req.name is not None and not req.name.strip():
+            raise HTTPException(status_code=400, detail="项目名称不能为空")
+        updated = runtime.project_store.update_project(
+            project_id,
+            name=req.name,
+            goal=req.goal,
+            knowledge_mounts=req.knowledge_mounts,
+        )
+        assert updated is not None
+        return {"project": _serialize_project(updated)}
 
     @app.get("/api/projects/{project_id}")
     async def api_get_project(
@@ -764,7 +863,10 @@ def create_app(
         goal = req.goal.strip()
         if not goal:
             raise HTTPException(status_code=400, detail="请先描述该项目要做什么")
-        questions = await runtime.planner.generate_intake_questions(project, goal)
+        knowledge_context = runtime.resolve_knowledge_context(project.knowledge_mounts)
+        questions = await runtime.planner.generate_intake_questions(
+            project, goal, knowledge_context=knowledge_context
+        )
         updated = runtime.project_store.save_intake_questions(
             project_id,
             goal=goal,
@@ -782,7 +884,10 @@ def create_app(
         project = runtime.project_store.get(project_id)
         if project is None:
             raise HTTPException(status_code=404, detail="项目不存在")
-        plan = await runtime.planner.generate_plan(project, req.answers)
+        knowledge_context = runtime.resolve_knowledge_context(project.knowledge_mounts)
+        plan = await runtime.planner.generate_plan(
+            project, req.answers, knowledge_context=knowledge_context
+        )
         updated = runtime.project_store.save_plan(
             project_id,
             answers=req.answers,
@@ -809,6 +914,7 @@ def create_app(
             answers=None,
             plan=req.plan,
             notification=req.notification,
+            knowledge_mounts=req.knowledge_mounts,
             runner_id=req.runner_id,
             update_runner=req.update_runner,
             keep_status=project.status in (ProjectStatus.ACTIVE, ProjectStatus.PAUSED),
@@ -1152,6 +1258,147 @@ def create_app(
             notify_on_ok=body.notify_on_ok,
         )
 
+    # === Knowledge Management Endpoints (Obsidian 风格 Markdown 知识库) ===
+
+    @app.get("/api/knowledge/tree")
+    async def api_knowledge_tree(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        tree = runtime.knowledge_store.list_tree()
+
+        def _count(nodes: list[Any], kind: str) -> int:
+            total = 0
+            for node in nodes:
+                if node.kind == kind:
+                    total += 1
+                total += _count(node.children, kind)
+            return total
+
+        return {
+            "tree": [node.model_dump(mode="json") for node in tree],
+            "total_files": _count(tree, "file"),
+            "total_folders": _count(tree, "folder"),
+        }
+
+    @app.post("/api/knowledge/folders")
+    async def api_knowledge_create_folder(
+        req: KnowledgeFolderRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            node = runtime.knowledge_store.create_folder(req.path)
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"folder": node.model_dump(mode="json")}
+
+    @app.patch("/api/knowledge/folders")
+    async def api_knowledge_rename_folder(
+        req: KnowledgeFolderRenameRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            node = runtime.knowledge_store.rename_folder(req.old_path, req.new_path)
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"folder": node.model_dump(mode="json")}
+
+    @app.delete("/api/knowledge/folders")
+    async def api_knowledge_delete_folder(
+        path: str,
+        recursive: bool = False,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, bool]:
+        try:
+            runtime.knowledge_store.delete_folder(path, recursive=recursive)
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"deleted": True}
+
+    @app.get("/api/knowledge/notes")
+    async def api_knowledge_get_note(
+        path: str,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            note = runtime.knowledge_store.get_note(path)
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"note": note.model_dump(mode="json")}
+
+    @app.put("/api/knowledge/notes")
+    async def api_knowledge_save_note(
+        req: KnowledgeSaveNoteRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            note = runtime.knowledge_store.save_note(
+                req.path, req.content, new_path=req.new_path
+            )
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"note": note.model_dump(mode="json")}
+
+    @app.delete("/api/knowledge/notes")
+    async def api_knowledge_delete_note(
+        path: str,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, bool]:
+        try:
+            runtime.knowledge_store.delete_note(path)
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"deleted": True}
+
+    @app.post("/api/knowledge/extract")
+    async def api_knowledge_extract(
+        req: KnowledgeExtractRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            raw_bytes: bytes | None = None
+            if req.content_base64.strip():
+                raw_bytes = decode_base64_content(req.content_base64)
+            raw_text: str | None = req.raw_text if req.raw_text != "" else None
+            if raw_bytes is None and raw_text is None:
+                raise ValueError("content_base64 与 raw_text 不能同时为空")
+            slug, markdown = await runtime.knowledge_extractor.extract_to_markdown(
+                filename=req.filename or "material",
+                raw_bytes=raw_bytes,
+                raw_text=raw_text,
+                hint=req.hint,
+                use_ai=req.use_ai,
+            )
+            target_name = req.target_name.strip() or slug
+            folder = req.folder.strip().strip("/")
+            rel_path = f"{folder}/{target_name}" if folder else target_name
+            note = runtime.knowledge_store.save_note(rel_path, markdown)
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"note": note.model_dump(mode="json")}
+
+    @app.post("/api/knowledge/refine")
+    async def api_knowledge_refine(
+        req: KnowledgeRefineRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            existing = runtime.knowledge_store.get_note(req.path)
+            refined = await runtime.knowledge_extractor.refine_markdown(
+                existing.content,
+                hint=req.hint,
+                filename=existing.source_filename or existing.name,
+            )
+            note = runtime.knowledge_store.save_note(req.path, refined)
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"note": note.model_dump(mode="json")}
+
+    @app.post("/api/knowledge/preview-context")
+    async def api_knowledge_preview_context(
+        req: KnowledgePreviewContextRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        summary = runtime.knowledge_store.resolve_mounts(req.mounts)
+        return summary.model_dump(mode="json")
+
     # === Contract Review Endpoints (合同审查智能体) ===
 
     @app.get("/api/contracts/runtimes")
@@ -1192,6 +1439,7 @@ def create_app(
                 runtime=req.runtime,
                 project_id=req.project_id,
                 callback_url=req.callback_url,
+                knowledge_mounts=req.knowledge_mounts,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1288,6 +1536,7 @@ def create_app(
                 runtime=req.runtime,
                 project_id=req.project_id,
                 callback_url=req.callback_url,
+                knowledge_mounts=req.knowledge_mounts,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

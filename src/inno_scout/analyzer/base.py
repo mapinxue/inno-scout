@@ -15,5 +15,10 @@ class BaseAnalyzer(ABC):
         self,
         patrol_name: str,
         observations: list[Observation],
+        *,
+        extra_context: str = "",
     ) -> PatrolReport:
-        """分析观测数据并生成结构化 PatrolReport。"""
+        """分析观测数据并生成结构化 PatrolReport。
+
+        extra_context 为项目挂载的知识库上下文（服务器信息 / 运维 Runbook / 约束）。
+        """

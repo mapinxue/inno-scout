@@ -20,6 +20,8 @@ import {
 import { useI18n } from "@/i18n/I18nProvider";
 import type { Locale, MessageKey } from "@/i18n/messages";
 import { ContractsView } from "./ContractsView";
+import { KnowledgeMountPicker } from "./KnowledgeMountPicker";
+import { KnowledgeView } from "./KnowledgeView";
 import { PluginsView } from "./PluginsView";
 import { ProjectWizard } from "./ProjectWizard";
 import { RunnersView } from "./RunnersView";
@@ -182,6 +184,7 @@ export function PatrolDashboard() {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newProjName, setNewProjName] = useState("");
   const [newProjGoal, setNewProjGoal] = useState("");
+  const [newProjMounts, setNewProjMounts] = useState<string[]>([]);
   const [creatingProject, setCreatingProject] = useState(false);
 
   // 当前项目巡查数据
@@ -361,6 +364,7 @@ export function PatrolDashboard() {
           name: newProjName.trim(),
           role: "ops_patrol",
           goal: newProjGoal.trim(),
+          knowledge_mounts: newProjMounts,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -370,6 +374,7 @@ export function PatrolDashboard() {
       setShowCreateModal(false);
       setNewProjName("");
       setNewProjGoal("");
+      setNewProjMounts([]);
       handleEnterProject(created);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -529,6 +534,8 @@ export function PatrolDashboard() {
     if (railSection === "projects") return isZh ? "AI 值守项目" : "AI Agent Projects";
     if (railSection === "runners") return isZh ? "Target Runners（执行节点）" : "Target Runners";
     if (railSection === "plugins") return isZh ? "插件管理（Plugins）" : "Plugins";
+    if (railSection === "contracts") return isZh ? "合同审查（Contracts）" : "Contract Review";
+    if (railSection === "knowledge") return isZh ? "知识管理（Knowledge）" : "Knowledge";
     if (railSection === "users") return isZh ? "用户管理（Users）" : "User Management";
     if (!activeProject) return isZh ? "请选择项目" : "Select a Project";
     if (railSection === "explore") return t("view.exploreTitle");
@@ -619,6 +626,7 @@ export function PatrolDashboard() {
           sec !== "projects" &&
           sec !== "runners" &&
           sec !== "plugins" &&
+          sec !== "knowledge" &&
           sec !== "users" &&
           !activeProject &&
           projects.length > 0
@@ -749,6 +757,11 @@ export function PatrolDashboard() {
                           {isZh ? "上次" : "Last"}: {relativeTime(p.last_run_at)}
                         </span>
                       )}
+                      {(p.knowledge_mounts?.length ?? 0) > 0 && (
+                        <span>
+                          {isZh ? "知识" : "Knowledge"}: <strong>{p.knowledge_mounts?.length}</strong>
+                        </span>
+                      )}
                     </div>
                     <span className="inline-flex items-center gap-1 font-semibold text-[#2563eb]">
                       {p.status === "active" || p.status === "paused"
@@ -784,6 +797,9 @@ export function PatrolDashboard() {
 
       {/* === 视图 0C2: 合同审查智能体工作台 === */}
       {railSection === "contracts" && <ContractsView />}
+
+      {/* === 视图 0C3: Obsidian 风格知识管理 === */}
+      {railSection === "knowledge" && <KnowledgeView />}
 
       {/* === 视图 0D: 管理员用户管理系统 === */}
       {railSection === "users" && user?.role === "admin" && (
@@ -1224,7 +1240,7 @@ export function PatrolDashboard() {
           <form
             onSubmit={handleCreateProject}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md space-y-4 rounded-xl border border-[#e2dfec] bg-white p-5 shadow-xl"
+            className="max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto rounded-xl border border-[#e2dfec] bg-white p-5 shadow-xl"
           >
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-bold text-[#1d1729]">
@@ -1270,6 +1286,13 @@ export function PatrolDashboard() {
                 className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
               />
             </div>
+
+            <KnowledgeMountPicker
+              value={newProjMounts}
+              onChange={setNewProjMounts}
+              compact
+              title={isZh ? "挂载知识（可选）" : "Mount knowledge (optional)"}
+            />
 
             <div className="flex justify-end gap-2 pt-1">
               <button

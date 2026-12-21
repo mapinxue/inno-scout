@@ -222,6 +222,7 @@ class ReviewRecord(BaseModel):
     file_sha256: str = ""
     status: ReviewStatus = ReviewStatus.PENDING
     runtime: str = "builtin"
+    knowledge_mounts: list[str] = Field(default_factory=list)
     overall_risk: str | None = None
     summary: str = ""
     risks_count: int = 0

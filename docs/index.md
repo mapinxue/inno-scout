@@ -27,6 +27,8 @@ features:
     details: 原生 Agent + output_type 强类型结构化校验与自动重试，支持 Tool Calling，兼容 DeepSeek、OpenAI、豆包等任意 OpenAI 协议模型。
   - title: 纵深安全与 TOTP 2FA
     details: 8080 后端端口绝对不对外暴露；管理员登录采用 PBKDF2-SHA256、HttpOnly Cookie、防爆破锁定与标准 TOTP 扫码 2FA + 一次性恢复码。
+  - title: 知识管理（Obsidian 风格）
+    details: 以纯文件夹树 + Markdown 笔记管理企业知识（无“知识库”实体），上传 .docx / .pdf / 文本材料由 PydanticAI 蒸馏为带 YAML frontmatter 的结构化笔记，可编辑与 AI 再蒸馏，并挂载注入到巡查项目与合同审查。
   - title: 合同审查智能体
     details: 上传 .docx / .pdf / 文本合同，确定性解析段落锚点；内置 PydanticAI 多专家 Agent 或 Codex / Claude Code CLI 引擎审查，输出经锚点校验的 Markdown 报告与带批注 Word 文档；内置 FIFO 沙箱队列，最多 X 个 Docker 沙箱容器并发轮转（默认 2）。
   - title: 现代控制台与自动 i18n

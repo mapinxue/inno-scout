@@ -48,6 +48,7 @@ async def compute_review(
     original: bytes,
     runtime: str,
     mock_ai: bool = False,
+    knowledge_context: str = "",
 ) -> ReviewComputation:
     """解析 → Runtime 审查 → 确定性锚点校验 → 组装 ReviewReport（纯内存计算）。"""
     started = time.perf_counter()
@@ -68,8 +69,22 @@ async def compute_review(
     )
 
     playbook = default_playbook()
+    knowledge_text = (knowledge_context or "").strip()
+    if knowledge_text:
+        audit.append(
+            {
+                "event": "knowledge_mounted",
+                "payload": {"chars": len(knowledge_text)},
+            }
+        )
     engine = build_runtime(settings, runtime, mock_ai=mock_ai)
-    request = ContractReviewRequest(review_id=review_id, title=title, index=index, playbook=playbook)
+    request = ContractReviewRequest(
+        review_id=review_id,
+        title=title,
+        index=index,
+        playbook=playbook,
+        knowledge_context=knowledge_text,
+    )
     outcome = await engine.review(request)
     audit.append(
         {

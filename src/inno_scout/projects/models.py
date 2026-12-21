@@ -80,6 +80,7 @@ class ProjectRecord(BaseModel):
     intake_answers: dict[str, Any] = Field(default_factory=dict)
     plan: ProjectPlan | None = None
     notification: NotificationConfig = Field(default_factory=NotificationConfig)
+    knowledge_mounts: list[str] = Field(default_factory=list)
     runner_id: int | None = None
     last_run_at: datetime | None = None
     next_run_at: datetime | None = None

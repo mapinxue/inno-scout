@@ -29,6 +29,7 @@ from inno_scout.contracts.runtime.builtin import BuiltinContractRuntime
 from inno_scout.contracts.store import ContractStore
 from inno_scout.engines import CLI_ENGINE_KINDS, probe_engine
 from inno_scout.engines.proc import run_cli_process
+from inno_scout.knowledge import KnowledgeStore
 
 # 透传给沙箱容器的环境变量（模型凭据 / 网关 / 代理 / 模型覆盖等）
 _SANDBOX_ENV_KEYS: tuple[str, ...] = (
@@ -113,6 +114,16 @@ class ContractReviewService:
         self.mock_ai = mock_ai
         self._builtin = BuiltinContractRuntime(settings, mock_ai=mock_ai)
         self._docker_ready: bool | None = None
+        self.knowledge_store = KnowledgeStore(self.store.db_path.parent / "knowledge")
+
+    def resolve_knowledge_context(self, mounts: list[str]) -> str:
+        """解析合同审查挂载的知识库路径并返回 Markdown 上下文。"""
+        if not mounts:
+            return ""
+        try:
+            return self.knowledge_store.resolve_mounts(mounts).context_markdown
+        except Exception:  # noqa: BLE001 - 知识库解析失败不应阻塞审查
+            return ""
 
     # --- runtimes ---
 
@@ -260,7 +271,10 @@ class ContractReviewService:
         return cmd
 
     async def _compute_in_docker_sandbox(
-        self, record: ReviewRecord
+        self,
+        record: ReviewRecord,
+        *,
+        knowledge_context: str = "",
     ) -> tuple[ReviewComputation, dict[str, Any]]:
         """在独立沙箱容器中执行一次审查计算，并回收 report / index / audit。"""
         review_id = record.id
@@ -284,6 +298,8 @@ class ContractReviewService:
                     "filename": record.filename,
                     "runtime": record.runtime,
                     "original_rel": original_rel,
+                    "knowledge_mounts": list(record.knowledge_mounts),
+                    "knowledge_context": knowledge_context,
                 },
                 ensure_ascii=False,
             ),
@@ -342,6 +358,7 @@ class ContractReviewService:
         runtime: str = RuntimeKind.BUILTIN.value,
         project_id: int | None = None,
         callback_url: str = "",
+        knowledge_mounts: list[str] | None = None,
     ) -> ReviewRecord:
         if not filename.strip():
             raise ValueError("filename 不能为空")
@@ -364,12 +381,19 @@ class ContractReviewService:
             runtime=runtime,
             project_id=project_id,
             callback_url=callback_url.strip(),
+            knowledge_mounts=knowledge_mounts,
         )
         self.store.save_original(record.id, filename, data)
         self.store.add_audit(
             record.id,
             "uploaded",
-            {"filename": filename, "bytes": len(data), "sha256": sha, "runtime": runtime},
+            {
+                "filename": filename,
+                "bytes": len(data),
+                "sha256": sha,
+                "runtime": runtime,
+                "knowledge_mounts": list(record.knowledge_mounts),
+            },
         )
         return record
 
@@ -392,10 +416,13 @@ class ContractReviewService:
             if original is None:
                 raise RuntimeError("找不到合同原件文件")
 
+            knowledge_context = self.resolve_knowledge_context(record.knowledge_mounts)
             backend = self.sandbox_backend()
             sandbox_meta: dict[str, Any] | None = None
             if backend == "docker":
-                comp, sandbox_meta = await self._compute_in_docker_sandbox(record)
+                comp, sandbox_meta = await self._compute_in_docker_sandbox(
+                    record, knowledge_context=knowledge_context
+                )
                 store.add_audit(review_id, "sandbox_container", sandbox_meta)
             else:
                 comp = await compute_review(
@@ -406,6 +433,7 @@ class ContractReviewService:
                     original=original,
                     runtime=record.runtime,
                     mock_ai=self.mock_ai,
+                    knowledge_context=knowledge_context,
                 )
 
             for event in comp.audit:

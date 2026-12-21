@@ -105,6 +105,8 @@ class OpenAIAnalyzer(BaseAnalyzer):
         self,
         patrol_name: str,
         observations: list[Observation],
+        *,
+        extra_context: str = "",
     ) -> PatrolReport:
         serialized = [obs.model_dump(mode="json") for obs in observations]
         user_prompt = (
@@ -112,6 +114,12 @@ class OpenAIAnalyzer(BaseAnalyzer):
             f"观测总数：{len(observations)}\n"
             f"原始观测数据（JSON）：\n{json.dumps(serialized, ensure_ascii=False, indent=2)}"
         )
+        context = (extra_context or "").strip()
+        if context:
+            user_prompt += (
+                "\n\n项目挂载知识库（服务器信息 / 运维 Runbook / 业务约束，请结合参考）：\n"
+                f"{context}"
+            )
 
         deps = PatrolDeps(patrol_name=patrol_name, observations=observations)
         result = await self._agent.run(user_prompt, deps=deps)

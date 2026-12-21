@@ -42,6 +42,7 @@ class ProjectStore:
                     intake_answers_json TEXT NOT NULL DEFAULT '{}',
                     plan_json TEXT,
                     notification_json TEXT NOT NULL DEFAULT '{}',
+                    knowledge_mounts_json TEXT NOT NULL DEFAULT '[]',
                     runner_id INTEGER,
                     last_run_at TEXT,
                     next_run_at TEXT,
@@ -58,6 +59,21 @@ class ProjectStore:
             }
             if "runner_id" not in existing_cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN runner_id INTEGER")
+            if "knowledge_mounts_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE projects ADD COLUMN knowledge_mounts_json TEXT NOT NULL DEFAULT '[]'"
+                )
+
+    @staticmethod
+    def _clean_mounts(mounts: list[str] | None) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for mount in mounts or []:
+            clean = str(mount).strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                result.append(clean)
+        return result
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ProjectRecord:
@@ -65,6 +81,7 @@ class ProjectStore:
         answers_raw = json.loads(row["intake_answers_json"] or "{}")
         plan_raw = json.loads(row["plan_json"]) if row["plan_json"] else None
         notif_raw = json.loads(row["notification_json"] or "{}")
+        mounts_raw = json.loads(row["knowledge_mounts_json"] or "[]")
 
         return ProjectRecord(
             id=int(row["id"]),
@@ -76,6 +93,7 @@ class ProjectStore:
             intake_answers=answers_raw,
             plan=ProjectPlan.model_validate(plan_raw) if plan_raw else None,
             notification=NotificationConfig.model_validate(notif_raw),
+            knowledge_mounts=[str(m) for m in mounts_raw] if isinstance(mounts_raw, list) else [],
             runner_id=int(row["runner_id"]) if row["runner_id"] is not None else None,
             last_run_at=datetime.fromisoformat(row["last_run_at"]) if row["last_run_at"] else None,
             next_run_at=datetime.fromisoformat(row["next_run_at"]) if row["next_run_at"] else None,
@@ -85,15 +103,33 @@ class ProjectStore:
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
-    def create(self, *, name: str, role: str = "ops_patrol", goal: str = "") -> ProjectRecord:
+    def create(
+        self,
+        *,
+        name: str,
+        role: str = "ops_patrol",
+        goal: str = "",
+        knowledge_mounts: list[str] | None = None,
+    ) -> ProjectRecord:
         now_iso = datetime.now(UTC).isoformat()
+        mounts_json = json.dumps(self._clean_mounts(knowledge_mounts), ensure_ascii=False)
         with self._connect() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO projects (name, role, goal, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO projects (
+                    name, role, goal, status, knowledge_mounts_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (name.strip(), role.strip() or "ops_patrol", goal.strip(), ProjectStatus.DRAFT.value, now_iso, now_iso),
+                (
+                    name.strip(),
+                    role.strip() or "ops_patrol",
+                    goal.strip(),
+                    ProjectStatus.DRAFT.value,
+                    mounts_json,
+                    now_iso,
+                    now_iso,
+                ),
             )
             project_id = int(cursor.lastrowid or 0)
             row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
@@ -114,19 +150,56 @@ class ProjectStore:
             cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
             return cur.rowcount > 0
 
-    def update_basic(self, project_id: int, *, name: str | None = None, goal: str | None = None) -> ProjectRecord | None:
+    def update_basic(
+        self,
+        project_id: int,
+        *,
+        name: str | None = None,
+        goal: str | None = None,
+        knowledge_mounts: list[str] | None = None,
+    ) -> ProjectRecord | None:
         current = self.get(project_id)
         if current is None:
             return None
         new_name = name.strip() if name is not None else current.name
         new_goal = goal.strip() if goal is not None else current.goal
+        new_mounts = (
+            self._clean_mounts(knowledge_mounts)
+            if knowledge_mounts is not None
+            else current.knowledge_mounts
+        )
         now_iso = datetime.now(UTC).isoformat()
         with self._connect() as conn:
             conn.execute(
-                "UPDATE projects SET name = ?, goal = ?, updated_at = ? WHERE id = ?",
-                (new_name, new_goal, now_iso, project_id),
+                """
+                UPDATE projects
+                SET name = ?, goal = ?, knowledge_mounts_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_name,
+                    new_goal,
+                    json.dumps(new_mounts, ensure_ascii=False),
+                    now_iso,
+                    project_id,
+                ),
             )
         return self.get(project_id)
+
+    def update_project(
+        self,
+        project_id: int,
+        *,
+        name: str | None = None,
+        goal: str | None = None,
+        knowledge_mounts: list[str] | None = None,
+    ) -> ProjectRecord | None:
+        return self.update_basic(
+            project_id,
+            name=name,
+            goal=goal,
+            knowledge_mounts=knowledge_mounts,
+        )
 
     def save_intake_questions(
         self,
@@ -155,6 +228,7 @@ class ProjectStore:
         answers: dict[str, Any] | None,
         plan: ProjectPlan,
         notification: NotificationConfig | None = None,
+        knowledge_mounts: list[str] | None = None,
         runner_id: int | None = None,
         update_runner: bool = False,
         keep_status: bool = False,
@@ -169,6 +243,12 @@ class ProjectStore:
         )
         plan_json = plan.model_dump_json()
         notif_json = (notification or current.notification).model_dump_json()
+        mounts = (
+            self._clean_mounts(knowledge_mounts)
+            if knowledge_mounts is not None
+            else current.knowledge_mounts
+        )
+        mounts_json = json.dumps(mounts, ensure_ascii=False)
         next_status = current.status.value if keep_status else ProjectStatus.PLANNING.value
         next_runner_id = runner_id if update_runner else current.runner_id
 
@@ -177,10 +257,19 @@ class ProjectStore:
                 """
                 UPDATE projects
                 SET intake_answers_json = ?, plan_json = ?, notification_json = ?,
-                    runner_id = ?, status = ?, updated_at = ?
+                    knowledge_mounts_json = ?, runner_id = ?, status = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (answers_json, plan_json, notif_json, next_runner_id, next_status, now_iso, project_id),
+                (
+                    answers_json,
+                    plan_json,
+                    notif_json,
+                    mounts_json,
+                    next_runner_id,
+                    next_status,
+                    now_iso,
+                    project_id,
+                ),
             )
         return self.get(project_id)
 

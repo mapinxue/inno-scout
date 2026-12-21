@@ -18,10 +18,21 @@ export interface ContractReviewRecord {
   low_count: number;
   error: string | null;
   callback_url: string;
+  knowledge_mounts?: string[];
   duration_ms: number;
   cost_usd: number | null;
   created_at: string;
   completed_at: string | null;
+}
+
+export interface ContractReviewCreatePayload {
+  title?: string;
+  filename: string;
+  content_base64: string;
+  runtime?: string;
+  project_id?: number | null;
+  callback_url?: string;
+  knowledge_mounts?: string[];
 }
 
 export interface ContractRiskItem {

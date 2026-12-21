@@ -16,6 +16,7 @@
 - **项目级告警配置**：每个项目可独立设置巡查周期、最低告警等级、冷却时间和飞书或通用 Webhook。
 - **远程 Target Runner**：把轻量执行节点部署到隔离内网或私有 VPC，通过单向出网完成心跳、拉取任务和回传观测，无需开放入站端口。
 - **自定义插件工作台**：在浏览器中编写和试跑 Python 或 TypeScript 脚本，管理插件专属环境变量，并用 `plugin.md` 记录用途与输入输出契约。
+- **知识管理（Obsidian 风格）**：在 `<data_dir>/knowledge/` 下以纯文件夹树 + Markdown 笔记维护企业知识，上传 `.docx` / `.pdf` / `.md` / `.txt` / `.yaml` / `.json` / `.csv` 等材料后由 PydanticAI 蒸馏为带 YAML frontmatter 的结构化 Markdown，支持编辑与 AI 再蒸馏（`MOCK_AI=true` 时确定性兜底），并可挂载注入到巡查项目与合同审查。
 - **合同审查智能体**：上传 `.docx` / `.pdf` / 文本合同，确定性解析为段落锚点索引，由内置 PydanticAI 多专家 Agent 或外部 Codex CLI / Claude Code 执行引擎审查（内置 FIFO 任务队列，最多 X 个沙箱容器并发轮转，`X` 由 `CONTRACT_MAX_CONCURRENT` 配置，默认 2），输出经锚点校验的 Markdown 报告与带批注 Word 文档。
 - **集中式管理控制台**：查看项目、问题流、巡查历史、风险趋势、Runner 节点与插件，支持中文/英文界面。
 
@@ -47,6 +48,7 @@ scout — FastAPI 控制面 :8080（仅 Docker 内网可见）
   ├─ 登录、TOTP 2FA 与项目级通知配置
   ├─ 多项目调度器与 SQLite 历史
   ├─ PydanticAI Intake / Plan / Patrol Agents
+  ├─ KnowledgeStore + KnowledgeExtractor（Obsidian 风格 Markdown 知识管理 + 项目/合同挂载）
   ├─ 合同审查：ContractService + ReviewScheduler（X 槽位）+ Sandbox 容器 / CLI 引擎
   ├─ 内置健康与安全采集器
   └─ Runner 任务队列与插件试跑
@@ -241,6 +243,7 @@ src/inno_scout/
   projects/      项目、Intake/Plan Agents 与计划生成
   runners/       Target Runner 注册表与客户端
   plugins/       插件模型、存储与脚本执行器
+  knowledge/     Obsidian 风格知识管理（KnowledgeStore / KnowledgeExtractor / 挂载解析）
   contracts/     合同审查（解析/锚点/Playbook/Runtime/调度队列/沙箱）
   engines/       Codex / Claude Code CLI 无头适配层
   notifiers/     飞书与通用 Webhook
@@ -258,6 +261,7 @@ config/          巡查目标 YAML 示例
 - [系统架构](https://mapinxue.github.io/inno-scout/guide/architecture)
 - [Target Runner](https://mapinxue.github.io/inno-scout/guide/runners)
 - [自定义插件](https://mapinxue.github.io/inno-scout/guide/plugins)
+- [知识管理](https://mapinxue.github.io/inno-scout/guide/knowledge)
 - [合同审查智能体架构](https://mapinxue.github.io/inno-scout/guide/contract-review-architecture)
 - [合同审查智能体 v1 实现](https://mapinxue.github.io/inno-scout/guide/contract-review-implementation)
 - [安全与 2FA](https://mapinxue.github.io/inno-scout/guide/security)

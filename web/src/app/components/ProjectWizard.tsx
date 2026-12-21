@@ -1,10 +1,11 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
   Bell,
+  BookOpen,
   CheckCircle2,
   Clock,
   Cpu,
@@ -13,6 +14,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
+import { KnowledgeMountPicker } from "./KnowledgeMountPicker";
 import type {
   NotificationConfig,
   ProjectPlan,
@@ -35,6 +37,9 @@ export function ProjectWizard({ project, runners, onUpdated }: ProjectWizardProp
   const [plan, setPlan] = useState<ProjectPlan | null>(project.plan);
   const [notification, setNotification] = useState<NotificationConfig>(project.notification);
   const [runnerId, setRunnerId] = useState<number | null>(project.runner_id ?? null);
+  const [knowledgeMounts, setKnowledgeMounts] = useState<string[]>(project.knowledge_mounts ?? []);
+  const [savingMounts, setSavingMounts] = useState(false);
+  const [mountNotice, setMountNotice] = useState<string | null>(null);
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(
     project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1,
   );
@@ -43,8 +48,14 @@ export function ProjectWizard({ project, runners, onUpdated }: ProjectWizardProp
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const syncKey = `${project.id}:${project.updated_at}`;
+  // 仅保存知识挂载时更新了 updated_at，跳过同步以免重置用户正在编辑的表单内容
+  const skipSyncKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
+    if (skipSyncKeyRef.current === syncKey) {
+      skipSyncKeyRef.current = null;
+      return;
+    }
     setGoal(project.goal || "");
     const nextAnswers: Record<string, string> = {};
     for (const q of project.intake_questions) {
@@ -56,12 +67,40 @@ export function ProjectWizard({ project, runners, onUpdated }: ProjectWizardProp
     setPlan(project.plan);
     setNotification(project.notification);
     setRunnerId(project.runner_id ?? null);
+    setKnowledgeMounts(project.knowledge_mounts ?? []);
+    setMountNotice(null);
     setActiveStep(project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1);
     setErrorMsg(null);
     setNotice(null);
     // 仅在切换项目或后端项目真正更新(updated_at变化)时同步，避免15秒轮询清空用户输入
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncKey]);
+
+  const mountsDirty =
+    JSON.stringify(knowledgeMounts) !== JSON.stringify(project.knowledge_mounts ?? []);
+
+  const handleSaveMounts = async () => {
+    setSavingMounts(true);
+    setErrorMsg(null);
+    setMountNotice(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ knowledge_mounts: knowledgeMounts }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const updated: ProjectRecord = data.project;
+      skipSyncKeyRef.current = `${updated.id}:${updated.updated_at}`;
+      onUpdated(updated, false);
+      setMountNotice(isZh ? "知识挂载已保存。" : "Knowledge mounts saved.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingMounts(false);
+    }
+  };
 
   const handleGenerateIntake = async (e: FormEvent) => {
     e.preventDefault();
@@ -616,6 +655,43 @@ export function ProjectWizard({ project, runners, onUpdated }: ProjectWizardProp
           </div>
         </div>
       )}
+
+      {/* 挂载知识上下文（任意步骤都可见） */}
+      <div className="mt-4 rounded-md border border-slate-200 bg-white p-5">
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+              <BookOpen className="h-4 w-4 text-blue-600" />
+              {isZh ? "挂载知识上下文" : "Mounted Knowledge Context"}
+            </div>
+            <p className="mt-0.5 text-[11.5px] text-slate-500">
+              {isZh
+                ? "挂载「知识」中的文件夹或 Markdown 笔记，AI 在信息索取与行程规划时会自动读取这些内容。"
+                : "Mount folders or Markdown notes from Knowledge; AI will use them during intake and planning."}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={savingMounts || !mountsDirty}
+            onClick={() => void handleSaveMounts()}
+            className="inline-flex items-center gap-1.5 rounded-md bg-[#2563eb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {savingMounts ? (isZh ? "保存中..." : "Saving...") : isZh ? "保存挂载" : "Save mounts"}
+          </button>
+        </div>
+        <KnowledgeMountPicker
+          value={knowledgeMounts}
+          onChange={setKnowledgeMounts}
+          title={isZh ? "选择要挂载的文件夹 / 笔记" : "Choose folders / notes to mount"}
+        />
+        {mountNotice && (
+          <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-emerald-700">
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            {mountNotice}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

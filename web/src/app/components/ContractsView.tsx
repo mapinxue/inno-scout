@@ -2,6 +2,7 @@
 
 import { ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
+  BookOpen,
   CheckCircle2,
   Download,
   FileSignature,
@@ -13,6 +14,7 @@ import {
   Upload,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
+import { KnowledgeMountPicker } from "./KnowledgeMountPicker";
 import type {
   ContractAuditItem,
   ContractQueueSnapshot,
@@ -94,6 +96,7 @@ export function ContractsView() {
 
   const [title, setTitle] = useState("");
   const [runtime, setRuntime] = useState("builtin");
+  const [knowledgeMounts, setKnowledgeMounts] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -198,11 +201,13 @@ export function ContractsView() {
           filename: file.name,
           content_base64: base64,
           runtime,
+          knowledge_mounts: knowledgeMounts,
         }),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.detail || "创建审查任务失败");
       setTitle("");
+      setKnowledgeMounts([]);
       if (fileRef.current) fileRef.current.value = "";
       if (typeof data.queue_position === "number" && data.queue_position > 0) {
         setNotice(isZh ? "已提交，排队第 " + data.queue_position + " 位" : "Queued at position " + data.queue_position);
@@ -314,6 +319,19 @@ export function ContractsView() {
               ))}
             </div>
           )}
+
+          <div className="mb-3">
+            <KnowledgeMountPicker
+              value={knowledgeMounts}
+              onChange={setKnowledgeMounts}
+              compact
+              title={
+                isZh
+                  ? "挂载审查依据（知识文件夹 / 笔记）"
+                  : "Mount review context (knowledge folders / notes)"
+              }
+            />
+          </div>
 
           {error && <div className="mb-2 rounded-md bg-[#fde8e8] px-2 py-1.5 text-[11px] text-[#b42318]">{error}</div>}
           {notice && <div className="mb-2 rounded-md bg-[#ecfdf3] px-2 py-1.5 text-[11px] text-[#067647]">{notice}</div>}
@@ -427,6 +445,20 @@ export function ContractsView() {
                   {record.filename} · {record.runtime} · {formatTime(record.created_at)}
                   {record.duration_ms > 0 && " · " + (record.duration_ms / 1000).toFixed(1) + "s"}
                 </div>
+                {(record.knowledge_mounts?.length ?? 0) > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                    <BookOpen className="h-3 w-3 shrink-0 text-[#2563eb]" />
+                    {record.knowledge_mounts?.map((mount) => (
+                      <span
+                        key={mount}
+                        className="inline-flex max-w-[240px] items-center gap-1 truncate rounded-full border border-[#bfdbfe] bg-[#eff6ff] px-2 py-0.5 text-[10px] font-medium text-[#1d4ed8]"
+                        title={mount}
+                      >
+                        {mount}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 {record.status === "completed" && (

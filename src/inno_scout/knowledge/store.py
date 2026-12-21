@@ -1,0 +1,431 @@
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+from contextlib import suppress
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from inno_scout.knowledge.models import KnowledgeMountSummary, KnowledgeNode, KnowledgeNote
+
+_FRONTMATTER_RE = re.compile(
+    r"^\ufeff?---[ \t]*\r?\n(.*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)",
+    re.DOTALL,
+)
+
+
+def split_frontmatter(content: str) -> tuple[dict[str, Any], str]:
+    """拆分可选 YAML frontmatter 与正文；无 frontmatter 或解析失败时安全降级。"""
+    text = content or ""
+    match = _FRONTMATTER_RE.match(text)
+    if match is None:
+        return {}, text
+    raw_yaml = match.group(1)
+    body = text[match.end() :]
+    try:
+        parsed = yaml.safe_load(raw_yaml)
+    except yaml.YAMLError:
+        parsed = None
+    meta = parsed if isinstance(parsed, dict) else {}
+    return meta, body
+
+
+def render_frontmatter(meta: dict[str, Any], body: str) -> str:
+    """把元数据渲染为 YAML frontmatter + 正文。"""
+    yaml_text = yaml.safe_dump(
+        meta,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    ).strip()
+    clean_body = (body or "").strip()
+    if clean_body:
+        return f"---\n{yaml_text}\n---\n\n{clean_body}\n"
+    return f"---\n{yaml_text}\n---\n"
+
+
+def _normalize_tags(value: Any) -> list[str]:
+    if isinstance(value, list | tuple):
+        tags = [str(item).strip() for item in value if str(item).strip()]
+    elif isinstance(value, str):
+        tags = [t.strip() for t in re.split(r"[,，\s]+", value) if t.strip()]
+    else:
+        tags = []
+    seen: set[str] = set()
+    result: list[str] = []
+    for tag in tags:
+        if tag not in seen:
+            seen.add(tag)
+            result.append(tag)
+    return result
+
+
+def _normalize_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    return bool(value)
+
+
+def normalize_metadata(meta: dict[str, Any], *, fallback_title: str = "") -> dict[str, Any]:
+    """把 frontmatter 元数据规整为标准字段。"""
+    title = str(meta.get("title") or "").strip() or fallback_title
+    raw_updated = meta.get("updated_at")
+    if isinstance(raw_updated, datetime | date):
+        updated_at = raw_updated.isoformat()
+    else:
+        updated_at = str(raw_updated or "").strip()
+    return {
+        "title": title,
+        "summary": str(meta.get("summary") or "").strip(),
+        "tags": _normalize_tags(meta.get("tags")),
+        "source_filename": str(meta.get("source_filename") or "").strip(),
+        "ai_extracted": _normalize_bool(meta.get("ai_extracted", False)),
+        "updated_at": updated_at,
+    }
+
+
+def _normalize_rel_path(rel_path: str) -> str:
+    """严格规范化相对路径并拒绝任何越界/隐藏路径。"""
+    if not isinstance(rel_path, str):
+        raise ValueError("路径必须是字符串")
+    raw = rel_path.strip()
+    if not raw:
+        raise ValueError("路径不能为空")
+    if "\x00" in raw:
+        raise ValueError("路径包含非法空字节")
+    if "\\" in raw:
+        raise ValueError("路径不允许包含反斜杠")
+    if raw.startswith("/"):
+        raise ValueError("路径必须是相对于知识库根目录的相对路径")
+
+    parts = [part for part in raw.split("/") if part != ""]
+    if not parts:
+        raise ValueError("路径不能为空")
+    for part in parts:
+        if part in (".", ".."):
+            raise ValueError("路径不允许包含 .. 或 . 片段")
+        if part.startswith("."):
+            raise ValueError("路径不允许包含隐藏文件或隐藏目录")
+        if part != part.strip():
+            raise ValueError("路径片段不能包含首尾空白")
+    return "/".join(parts)
+
+
+def _normalize_note_path(rel_path: str) -> str:
+    normalized = _normalize_rel_path(rel_path)
+    if not normalized.lower().endswith(".md"):
+        normalized = f"{normalized}.md"
+    return normalized
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-knowledge-", suffix=".md")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _mtime_iso(path: Path) -> str:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=UTC).isoformat()
+    except OSError:
+        return ""
+
+
+class KnowledgeStore:
+    """基于文件系统的 Markdown 知识库（纯文件夹 + .md 笔记）。"""
+
+    def __init__(self, root_dir: Path) -> None:
+        self.root_dir = Path(root_dir)
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.root_dir = self.root_dir.resolve()
+
+    # --- path guards ---
+
+    def _resolve_fs(self, rel_path: str) -> Path:
+        target = (self.root_dir / rel_path).resolve()
+        if target != self.root_dir and self.root_dir not in target.parents:
+            raise ValueError("路径越界，拒绝访问")
+        return target
+
+    # --- tree / folders ---
+
+    def _file_node(self, path: Path, rel: str) -> KnowledgeNode:
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            content = ""
+        meta, _body = split_frontmatter(content)
+        stem = path.stem
+        normalized = normalize_metadata(meta, fallback_title=stem)
+        try:
+            size_bytes = path.stat().st_size
+        except OSError:
+            size_bytes = len(content.encode("utf-8"))
+        return KnowledgeNode(
+            name=path.name,
+            path=rel,
+            kind="file",
+            title=normalized["title"],
+            summary=normalized["summary"],
+            tags=normalized["tags"],
+            source_filename=normalized["source_filename"],
+            ai_extracted=normalized["ai_extracted"],
+            size_bytes=size_bytes,
+            updated_at=normalized["updated_at"] or _mtime_iso(path),
+        )
+
+    def _folder_node(self, folder: Path, rel: str) -> KnowledgeNode:
+        return KnowledgeNode(
+            name=folder.name,
+            path=rel,
+            kind="folder",
+            title=folder.name,
+            updated_at=_mtime_iso(folder),
+            children=self._list_children(folder, rel),
+        )
+
+    def list_tree(self) -> list[KnowledgeNode]:
+        """列出整棵目录树：文件夹在前、.md 文件在后，按字母排序；空文件夹也保留。"""
+        return self._list_children(self.root_dir, "")
+
+    def _list_children(self, folder: Path, rel: str) -> list[KnowledgeNode]:
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: (p.name.lower(), p.name))
+        except OSError:
+            return []
+        dirs = [
+            e for e in entries if e.is_dir() and not e.name.startswith(".") and not e.is_symlink()
+        ]
+        files = [
+            e
+            for e in entries
+            if e.is_file() and e.suffix.lower() == ".md" and not e.name.startswith(".")
+        ]
+        nodes: list[KnowledgeNode] = []
+        for directory in dirs:
+            child_rel = f"{rel}/{directory.name}" if rel else directory.name
+            nodes.append(self._folder_node(directory, child_rel))
+        for file_path in files:
+            child_rel = f"{rel}/{file_path.name}" if rel else file_path.name
+            nodes.append(self._file_node(file_path, child_rel))
+        return nodes
+
+    def create_folder(self, rel_path: str) -> KnowledgeNode:
+        normalized = _normalize_rel_path(rel_path)
+        target = self._resolve_fs(normalized)
+        if target.exists() and not target.is_dir():
+            raise ValueError(f"路径已存在同名文件: {normalized}")
+        target.mkdir(parents=True, exist_ok=True)
+        return self._folder_node(target, normalized)
+
+    def rename_folder(self, old_path: str, new_path: str) -> KnowledgeNode:
+        old_rel = _normalize_rel_path(old_path)
+        new_rel = _normalize_rel_path(new_path)
+        old_target = self._resolve_fs(old_rel)
+        new_target = self._resolve_fs(new_rel)
+        if not old_target.exists():
+            raise FileNotFoundError(f"文件夹不存在: {old_rel}")
+        if not old_target.is_dir():
+            raise ValueError(f"路径不是文件夹: {old_rel}")
+        if old_rel == new_rel:
+            return self._folder_node(old_target, old_rel)
+        if new_target.exists():
+            raise ValueError(f"目标路径已存在: {new_rel}")
+        new_target.parent.mkdir(parents=True, exist_ok=True)
+        old_target.rename(new_target)
+        return self._folder_node(new_target, new_rel)
+
+    def delete_folder(self, rel_path: str, recursive: bool = False) -> None:
+        normalized = _normalize_rel_path(rel_path)
+        target = self._resolve_fs(normalized)
+        if not target.exists():
+            raise FileNotFoundError(f"文件夹不存在: {normalized}")
+        if not target.is_dir():
+            raise ValueError(f"路径不是文件夹: {normalized}")
+        if any(target.iterdir()):
+            if not recursive:
+                raise ValueError("文件夹非空；如需删除请设置 recursive=true")
+            import shutil
+
+            shutil.rmtree(target)
+        else:
+            target.rmdir()
+
+    # --- notes ---
+
+    def _build_note(self, path: Path, rel: str) -> KnowledgeNote:
+        content = path.read_text(encoding="utf-8", errors="replace")
+        meta, body = split_frontmatter(content)
+        normalized = normalize_metadata(meta, fallback_title=path.stem)
+        try:
+            size_bytes = path.stat().st_size
+        except OSError:
+            size_bytes = len(content.encode("utf-8"))
+        parent = path.parent.relative_to(self.root_dir).as_posix()
+        folder = "" if parent == "." else parent
+        return KnowledgeNote(
+            path=rel,
+            folder=folder,
+            name=path.name,
+            title=normalized["title"],
+            summary=normalized["summary"],
+            tags=normalized["tags"],
+            source_filename=normalized["source_filename"],
+            ai_extracted=normalized["ai_extracted"],
+            content=content,
+            body=body,
+            updated_at=normalized["updated_at"] or _mtime_iso(path),
+            size_bytes=size_bytes,
+        )
+
+    def get_note(self, rel_path: str) -> KnowledgeNote:
+        normalized = _normalize_note_path(rel_path)
+        target = self._resolve_fs(normalized)
+        if not target.exists():
+            raise FileNotFoundError(f"笔记不存在: {normalized}")
+        if target.is_dir():
+            raise ValueError(f"路径是文件夹而非笔记: {normalized}")
+        return self._build_note(target, normalized)
+
+    def save_note(
+        self,
+        rel_path: str,
+        content: str,
+        new_path: str | None = None,
+    ) -> KnowledgeNote:
+        normalized = _normalize_note_path(rel_path)
+        target = self._resolve_fs(normalized)
+        if target.exists() and target.is_dir():
+            raise ValueError(f"路径是文件夹而非笔记: {normalized}")
+
+        if new_path:
+            new_rel = _normalize_note_path(new_path)
+            new_target = self._resolve_fs(new_rel)
+            if new_target.exists() and new_target.is_dir():
+                raise ValueError(f"目标路径是文件夹: {new_rel}")
+            if new_rel != normalized:
+                new_target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    target.replace(new_target)
+                _atomic_write(new_target, content)
+                return self._build_note(new_target, new_rel)
+
+        _atomic_write(target, content)
+        return self._build_note(target, normalized)
+
+    def delete_note(self, rel_path: str) -> None:
+        normalized = _normalize_note_path(rel_path)
+        target = self._resolve_fs(normalized)
+        if not target.exists():
+            raise FileNotFoundError(f"笔记不存在: {normalized}")
+        if target.is_dir():
+            raise ValueError(f"路径是文件夹而非笔记: {normalized}")
+        target.unlink()
+
+    # --- mounts ---
+
+    def _collect_mount_files(self, mount: str) -> tuple[str, list[str]]:
+        try:
+            rel = _normalize_rel_path(mount)
+        except ValueError:
+            return "", []
+        target = self._resolve_fs(rel)
+        if target.is_dir():
+            files: list[str] = []
+            for md in sorted(
+                target.rglob("*.md"),
+                key=lambda p: p.relative_to(self.root_dir).as_posix().lower(),
+            ):
+                rel_path = md.relative_to(self.root_dir).as_posix()
+                if not md.is_file():
+                    continue
+                if any(seg.startswith(".") for seg in rel_path.split("/")):
+                    continue
+                files.append(rel_path)
+            return rel, files
+        if target.is_file() and target.suffix.lower() == ".md":
+            return rel, [rel]
+        if not target.exists():
+            candidate = f"{rel}.md"
+            candidate_target = self._resolve_fs(candidate)
+            if candidate_target.is_file():
+                return candidate, [candidate]
+        return rel, []
+
+    def resolve_mounts(
+        self,
+        mounts: list[str],
+        max_chars: int = 24000,
+    ) -> KnowledgeMountSummary:
+        """解析项目 / 合同审查挂载：支持文件夹（递归）与单个 .md 文件，缺失路径优雅跳过。"""
+        resolved_mounts: list[str] = []
+        seen_mounts: set[str] = set()
+        files: list[str] = []
+        seen_files: set[str] = set()
+
+        for mount in mounts or []:
+            if not isinstance(mount, str) or not mount.strip():
+                continue
+            normalized_mount, collected = self._collect_mount_files(mount)
+            if not normalized_mount:
+                continue
+            if not collected:
+                continue
+            if normalized_mount not in seen_mounts:
+                seen_mounts.add(normalized_mount)
+                resolved_mounts.append(normalized_mount)
+            for rel in collected:
+                if rel not in seen_files:
+                    seen_files.add(rel)
+                    files.append(rel)
+
+        limit = max(0, int(max_chars))
+        blocks: list[str] = []
+        included: list[str] = []
+        total_chars = 0
+
+        for rel in files:
+            try:
+                note = self.get_note(rel)
+            except (OSError, ValueError):
+                continue
+            block = f"### [Knowledge: {rel}]\n{note.content.strip()}"
+            separator = "\n\n" if blocks else ""
+            remaining = limit - total_chars - len(separator)
+            if remaining <= 0:
+                break
+            if len(block) > remaining:
+                header = f"### [Knowledge: {rel}]\n"
+                if remaining <= len(header):
+                    break
+                block = block[:remaining]
+                blocks.append(block)
+                included.append(rel)
+                total_chars += len(separator) + len(block)
+                break
+            blocks.append(block)
+            included.append(rel)
+            total_chars += len(separator) + len(block)
+
+        context_markdown = "\n\n".join(blocks)
+        return KnowledgeMountSummary(
+            mounts=resolved_mounts,
+            file_count=len(included),
+            total_chars=len(context_markdown),
+            files=included,
+            context_markdown=context_markdown,
+        )

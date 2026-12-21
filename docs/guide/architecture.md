@@ -19,6 +19,8 @@ inno-scout Control Plane (FastAPI + Multi-Project Scheduler, :8080)
    ├── OpenAIAnalyzer    (PydanticAI Patrol Agent + Tool Calling)
    ├── RunnerStore       (远程 Target Runner 注册表与任务派发队列)
    ├── PluginStore       (plugin.md + 加密环境变量 + Python/TS 沙箱)
+   ├── KnowledgeStore    (<data_dir>/knowledge 纯文件夹 + .md 笔记 + 挂载解析 resolve_mounts)
+   ├── KnowledgeExtractor (docx/pdf/文本提取 + PydanticAI 蒸馏 + 确定性兜底)
    ├── ContractStore     (contract_reviews / contract_audit_log + .data/contracts 制品)
    ├── ContractReviewService (解析 → Runtime → 确定性锚点校验 → 报告/Word 批注 → 回调)
    ├── ReviewScheduler   (FIFO 队列 + X 个沙箱槽位，CONTRACT_MAX_CONCURRENT，默认 2)
@@ -57,6 +59,18 @@ inno-scout Control Plane (FastAPI + Multi-Project Scheduler, :8080)
 控制面后台循环每 15 秒扫描 SQLite 中 `status = 'active'` 且到达 `next_run_at` 的项目：
 - 若项目未绑定远程 Runner（`runner_id = NULL`）：控制面本地并发采集并直接执行 PydanticAI 研判；
 - 若项目绑定了远程 Runner：控制面向 `runner_tasks` 入队任务，待内网 Runner 拉取执行并上报 `Observation[]` 后，由控制面完成 AI 研判、SQLite 入库与告警分发。
+
+## 知识管理（Obsidian 风格 Markdown 知识库）
+
+知识管理模块位于 `src/inno_scout/knowledge/`，API 挂在 `/api/knowledge/*`，为项目巡查与合同审查提供可挂载的企业知识：
+
+- **`KnowledgeStore`**（`knowledge/store.py`）：以 `<data_dir>/knowledge/`（`STATE_DB_PATH` 同级的 `knowledge/` 目录）为根，直接维护纯文件夹树 + `.md` 笔记，不引入“知识库”实体或数据库表；元数据保存在 YAML frontmatter（`title` / `summary` / `tags` / `source_filename` / `ai_extracted` / `updated_at`）。所有路径经过严格相对路径守卫并采用原子写入。
+- **`KnowledgeExtractor`**（`knowledge/extractor.py`）：提取 `.docx` / `.pdf` / 文本材料，优先通过 PydanticAI Agent 蒸馏为结构化 Markdown；`MOCK_AI=true`、未配置 `LLM_API_KEY`、显式 `use_ai=false` 或模型失败时回退到 `deterministic_markdown()`，已有笔记也可通过 `refine_markdown()` 做 AI 再蒸馏。
+- **挂载注入**：项目与合同审查都通过 `knowledge_mounts`（文件夹递归或单个 `.md`）引用笔记，`resolve_mounts()` 按挂载顺序去重、跳过缺失路径，并按默认 24000 字符预算生成 `### [Knowledge: path]` 上下文块：
+  - 巡查项目：注入 `ProjectPlanner` 的 Intake / Plan Agents，以及 `OpenAIAnalyzer` 研判（经 `PatrolRunner` 的 `extra_context`）；
+  - 合同审查：注入 `BuiltinContractRuntime` 的分诊/专家/仲裁 prompt，以及 `ExternalCliContractRuntime` 的沙箱工作区 `KNOWLEDGE.md` 与 Codex 内联 prompt，沙箱任务请求同样携带已解析的 `knowledge_context`。
+
+完整说明见 [知识管理（Obsidian 风格 Markdown 知识库）](./knowledge.md)。
 
 ## 合同审查智能体（Contract Review）
 

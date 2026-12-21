@@ -150,6 +150,7 @@ export interface ProjectRecord {
   intake_answers: Record<string, unknown>;
   plan: ProjectPlan | null;
   notification: NotificationConfig;
+  knowledge_mounts?: string[];
   runner_id: number | null;
   last_run_at: string | null;
   next_run_at: string | null;

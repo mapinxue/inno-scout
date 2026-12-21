@@ -194,6 +194,13 @@ def parse_services_from_answers(
     )
 
 
+def _knowledge_block(knowledge_context: str) -> str:
+    context = (knowledge_context or "").strip()
+    if not context:
+        return ""
+    return f"\n\n参考知识库（项目挂载的内部知识文档，请结合其中的服务器信息 / 运维手册 / 规范约束）：\n{context}"
+
+
 class ProjectPlanner:
     """基于 PydanticAI Agent 的信息索取与巡查行程定制器（含本地规则兜底）。"""
 
@@ -225,12 +232,18 @@ class ProjectPlanner:
                 model_settings={"temperature": 0.2},
             )
 
-    async def generate_intake_questions(self, project: ProjectRecord, goal: str) -> list[IntakeField]:
+    async def generate_intake_questions(
+        self,
+        project: ProjectRecord,
+        goal: str,
+        *,
+        knowledge_context: str = "",
+    ) -> list[IntakeField]:
         fallback = _default_ops_questions(goal)
         if self._intake_agent is None:
             return fallback
 
-        user_prompt = f"项目名称：{project.name}\nAgent 角色：{project.role}\n项目目标：{goal}"
+        user_prompt = f"项目名称：{project.name}\nAgent 角色：{project.role}\n项目目标：{goal}{_knowledge_block(knowledge_context)}"
         try:
             result = await self._intake_agent.run(user_prompt)
             parsed = list(result.output.questions)
@@ -247,6 +260,8 @@ class ProjectPlanner:
         self,
         project: ProjectRecord,
         answers: dict[str, Any],
+        *,
+        knowledge_context: str = "",
     ) -> ProjectPlan:
         patrol_config = parse_services_from_answers(project.name, answers)
         try:
@@ -293,6 +308,7 @@ class ProjectPlanner:
             f"项目名称：{project.name}\n"
             f"项目目标：{project.goal}\n"
             f"管理员填写的信息：{json.dumps(answers, ensure_ascii=False, indent=2)}"
+            f"{_knowledge_block(knowledge_context)}"
         )
         try:
             result = await self._plan_agent.run(user_prompt)

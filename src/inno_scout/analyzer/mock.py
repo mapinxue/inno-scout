@@ -13,6 +13,8 @@ class MockAnalyzer(BaseAnalyzer):
         self,
         patrol_name: str,
         observations: list[Observation],
+        *,
+        extra_context: str = "",
     ) -> PatrolReport:
         findings: list[Finding] = []
         max_severity = Severity.OK

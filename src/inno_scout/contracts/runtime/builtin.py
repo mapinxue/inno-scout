@@ -259,11 +259,22 @@ def _rules_text(playbook: Playbook, topics: set[str]) -> str:
     return "\n".join(lines) or "（无对应规则）"
 
 
+def _knowledge_section(request: ContractReviewRequest) -> str:
+    context = (request.knowledge_context or "").strip()
+    if not context:
+        return ""
+    return (
+        "\n\n===== 企业知识库参考（合同模板 / 特定条款 / 红线要求，请作为审查依据一并参考） =====\n"
+        f"{context}"
+    )
+
+
 def _build_triage_prompt(request: ContractReviewRequest, digest: str) -> str:
     return (
         f"合同名称：{request.title}\n"
         f"段落数：{len(request.index.paragraphs)}；总字数：{request.index.total_chars}\n\n"
         f"合同正文（带 [P-xxx] 段落锚点）：\n{digest}"
+        f"{_knowledge_section(request)}"
     )
 
 
@@ -281,6 +292,7 @@ def _build_expert_prompt(
         f"你的专家角色：{group['label']}专家。{group['instruction']}\n\n"
         f"本组 Playbook 规则：\n{_rules_text(request.playbook, topics)}\n\n"
         f"合同正文（带 [P-xxx] 段落锚点；若为目录请用 search_clauses / read_clause 精确阅读原文）：\n{digest}\n\n"
+        f"{_knowledge_section(request)}\n\n"
         f"请输出本组发现的风险（没有则 risks 为空数组）。所有 paragraph_id 与 exact_quote 必须来自上面的合同原文。"
     )
 
@@ -454,7 +466,12 @@ def rule_based_review(request: ContractReviewRequest) -> RuntimeOutcome:
         risks=risks,
         triage=triage,
         usage={},
-        trace=[{"step": "rule_based", "ok": True, "candidates": len(risks)}],
+        trace=[{"step": "rule_based", "ok": True, "candidates": len(risks)}]
+        + (
+            [{"step": "knowledge_context", "chars": len(request.knowledge_context.strip())}]
+            if (request.knowledge_context or "").strip()
+            else []
+        ),
         model="rule-based",
     )
 

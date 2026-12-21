@@ -42,6 +42,7 @@ class ContractStore:
                     file_sha256 TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'pending',
                     runtime TEXT NOT NULL DEFAULT 'builtin',
+                    knowledge_mounts_json TEXT NOT NULL DEFAULT '[]',
                     overall_risk TEXT,
                     summary TEXT NOT NULL DEFAULT '',
                     risks_count INTEGER NOT NULL DEFAULT 0,
@@ -69,6 +70,15 @@ class ContractStore:
                 )
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(contract_reviews)").fetchall()
+            }
+            if "knowledge_mounts_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE contract_reviews ADD COLUMN "
+                    "knowledge_mounts_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     # --- records ---
 
@@ -82,15 +92,21 @@ class ContractStore:
         runtime: str,
         project_id: int | None = None,
         callback_url: str = "",
+        knowledge_mounts: list[str] | None = None,
     ) -> ReviewRecord:
         now = datetime.now(UTC)
+        clean_mounts: list[str] = []
+        for mount in knowledge_mounts or []:
+            text = str(mount).strip()
+            if text and text not in clean_mounts:
+                clean_mounts.append(text)
         with self._connect() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO contract_reviews (
                     project_id, title, filename, source_type, file_sha256,
-                    status, runtime, callback_url, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, runtime, knowledge_mounts_json, callback_url, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project_id,
@@ -100,6 +116,7 @@ class ContractStore:
                     file_sha256,
                     ReviewStatus.PENDING.value,
                     runtime,
+                    json.dumps(clean_mounts, ensure_ascii=False),
                     callback_url,
                     now.isoformat(),
                 ),
@@ -166,6 +183,14 @@ class ContractStore:
     def _row_to_record(self, row: sqlite3.Row) -> ReviewRecord:
         data: dict[str, Any] = dict(row)
         data.pop("report_json", None)
+        mounts_raw = data.pop("knowledge_mounts_json", "[]")
+        try:
+            parsed_mounts = json.loads(mounts_raw or "[]")
+        except (TypeError, json.JSONDecodeError):
+            parsed_mounts = []
+        data["knowledge_mounts"] = (
+            [str(m) for m in parsed_mounts] if isinstance(parsed_mounts, list) else []
+        )
         return ReviewRecord.model_validate(data)
 
     def get_review(self, review_id: int) -> ReviewRecord | None:

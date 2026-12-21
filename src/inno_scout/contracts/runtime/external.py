@@ -19,7 +19,8 @@ from inno_scout.engines import EngineKind, create_cli_engine
 
 CLI_PROMPT = (
     "请阅读当前目录下的 TASK.md，并严格按其要求完成合同审查："
-    "阅读 CONTRACT.md 与 PLAYBOOK.md 后，最终只输出符合 OUTPUT_SCHEMA.json 的 JSON。"
+    "阅读 CONTRACT.md、PLAYBOOK.md（以及若存在的 KNOWLEDGE.md）后，"
+    "最终只输出符合 OUTPUT_SCHEMA.json 的 JSON。"
 )
 
 CLI_OUTPUT_SCHEMA: dict[str, Any] = {
@@ -79,26 +80,40 @@ class _CliPayload(BaseModel):
 
 def build_task_brief(request: ContractReviewRequest) -> str:
     """写入沙箱工作区的 TASK.md：外部 Agent 的任务书。"""
+    has_knowledge = bool((request.knowledge_context or "").strip())
+    knowledge_file_line = (
+        "- KNOWLEDGE.md：企业知识库补充材料（合同模板 / 特定条款 / 红线要求），审查时必须一并参考\n"
+        if has_knowledge
+        else ""
+    )
+    steps: list[str] = ["通读 PLAYBOOK.md，逐条对照 CONTRACT.md 审查合同；"]
+    if has_knowledge:
+        steps.append(
+            "同时通读 KNOWLEDGE.md（企业知识库补充材料），把其中的模板条款 / 红线 / 约束纳入审查依据；"
+        )
+    steps.append("找出所有违反 Playbook 立场、条款失衡、缺失或存在重大风险的条款；")
+    steps.append(
+        "每条风险必须给出：\n"
+        "   - rule_id：对应的 Playbook 规则 ID（如 PB-LIA-01；无对应则 null）\n"
+        "   - topic：payment / liability / termination / ip / confidentiality / compliance / dispute / other\n"
+        "   - severity：high / medium / low（红线规则命中为 high）\n"
+        "   - title：一句话风险标题\n"
+        "   - paragraph_id：必须是 CONTRACT.md 中真实存在的 [P-xxx] 锚点\n"
+        "   - exact_quote：从该段落逐字复制的原文（不得改写、不得省略、不得跨段拼接）\n"
+        "   - issue：问题说明\n"
+        "   - suggestion：具体可执行的修改建议"
+    )
+    steps.append("最多输出 15 条，按严重度排序；没有风险时 risks 输出 []；")
+    steps.append("使用中文输出 summary / title / issue / suggestion；")
+    steps.append("最终输出必须严格符合 OUTPUT_SCHEMA.json（只输出 JSON）。")
+    numbered_steps = "\n".join(f"{idx}. {step}" for idx, step in enumerate(steps, start=1))
     return f"""你是企业合同审查专家。当前工作目录下有以下文件：
 - CONTRACT.md：待审查合同全文，每个段落带有 [P-xxx] 锚点（必须以此 ID 与原文引用定位）
 - PLAYBOOK.md：企业合同审查 Playbook（我方立场 + 检查要点 + 默认风险级别）
-- OUTPUT_SCHEMA.json：你必须输出的 JSON Schema
+{knowledge_file_line}- OUTPUT_SCHEMA.json：你必须输出的 JSON Schema
 
 任务：
-1. 通读 PLAYBOOK.md，逐条对照 CONTRACT.md 审查合同；
-2. 找出所有违反 Playbook 立场、条款失衡、缺失或存在重大风险的条款；
-3. 每条风险必须给出：
-   - rule_id：对应的 Playbook 规则 ID（如 PB-LIA-01；无对应则 null）
-   - topic：payment / liability / termination / ip / confidentiality / compliance / dispute / other
-   - severity：high / medium / low（红线规则命中为 high）
-   - title：一句话风险标题
-   - paragraph_id：必须是 CONTRACT.md 中真实存在的 [P-xxx] 锚点
-   - exact_quote：从该段落逐字复制的原文（不得改写、不得省略、不得跨段拼接）
-   - issue：问题说明
-   - suggestion：具体可执行的修改建议
-4. 最多输出 15 条，按严重度排序；没有风险时 risks 输出 []；
-5. 使用中文输出 summary / title / issue / suggestion；
-6. 最终输出必须严格符合 OUTPUT_SCHEMA.json（只输出 JSON）。
+{numbered_steps}
 
 合同标题：{request.title}
 合同段落数：{len(request.index.paragraphs)}
@@ -112,6 +127,10 @@ def build_inline_prompt(request: ContractReviewRequest) -> str:
     放弃），且 --output-schema 在自定义 responses 网关下会压扁输出；内联 prompt 则稳定产出
     14-15 条风险。Claude Code 的文件读取流程已实测有效，继续用 CLI_PROMPT。
     """
+    knowledge = (request.knowledge_context or "").strip()
+    knowledge_section = (
+        f"\n\n===== KNOWLEDGE =====\n{knowledge}" if knowledge else ""
+    )
     return (
         "你是资深企业合同审查专家。请逐条对照 PLAYBOOK 审查下面的 CONTRACT，找出所有违反 Playbook 立场、"
         "条款失衡、缺失或存在重大风险的条款并输出。\n"
@@ -126,6 +145,7 @@ def build_inline_prompt(request: ContractReviewRequest) -> str:
         f"合同标题：{request.title}\n\n"
         f"===== CONTRACT =====\n{request.index.to_markdown()}\n\n"
         f"===== PLAYBOOK =====\n{render_playbook_markdown(request.playbook)}"
+        f"{knowledge_section}"
     )
 
 
@@ -161,6 +181,9 @@ class ExternalCliContractRuntime(BaseContractRuntime):
             (workdir / "PLAYBOOK.md").write_text(
                 render_playbook_markdown(request.playbook), encoding="utf-8"
             )
+            knowledge = (request.knowledge_context or "").strip()
+            if knowledge:
+                (workdir / "KNOWLEDGE.md").write_text(knowledge, encoding="utf-8")
             (workdir / "OUTPUT_SCHEMA.json").write_text(
                 json.dumps(CLI_OUTPUT_SCHEMA, ensure_ascii=False, indent=2), encoding="utf-8"
             )

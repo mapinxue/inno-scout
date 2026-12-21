@@ -56,6 +56,7 @@ class PatrolRunner:
         dry_run: bool = False,
         notify_on_ok: bool = False,
         project_id: int | None = None,
+        extra_context: str = "",
     ) -> PatrolOutcome:
         observations = await self.collect_all(config)
         return await self.process_observations(
@@ -64,6 +65,7 @@ class PatrolRunner:
             dry_run=dry_run,
             notify_on_ok=notify_on_ok,
             project_id=project_id,
+            extra_context=extra_context,
         )
 
     async def process_observations(
@@ -74,8 +76,16 @@ class PatrolRunner:
         dry_run: bool = False,
         notify_on_ok: bool = False,
         project_id: int | None = None,
+        extra_context: str = "",
     ) -> PatrolOutcome:
-        report = await self.analyzer.analyze(config.patrol_name, observations)
+        if (extra_context or "").strip():
+            report = await self.analyzer.analyze(
+                config.patrol_name,
+                observations,
+                extra_context=extra_context,
+            )
+        else:
+            report = await self.analyzer.analyze(config.patrol_name, observations)
         self.state_store.record_run(report, observations, project_id=project_id)
 
         actionable = report.actionable_findings

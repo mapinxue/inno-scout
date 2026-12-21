@@ -15,6 +15,7 @@ class ContractReviewRequest(BaseModel):
     title: str
     index: ContractIndex
     playbook: Playbook
+    knowledge_context: str = ""
 
 
 class RuntimeOutcome(BaseModel):
