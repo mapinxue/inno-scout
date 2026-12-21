@@ -1,11 +1,12 @@
 # Stage 1: install dependencies
-FROM node:22-alpine AS deps
+FROM docker.1ms.run/library/node:22-alpine AS deps
 WORKDIR /app
 COPY package.json package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+RUN npm config set registry https://registry.npmmirror.com \
+    && if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
 # Stage 2: build Next.js standalone bundle
-FROM node:22-alpine AS builder
+FROM docker.1ms.run/library/node:22-alpine AS builder
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 ARG SCOUT_API_URL=http://scout:8080
@@ -15,7 +16,7 @@ COPY . .
 RUN npm run build
 
 # Stage 3: minimal production runner
-FROM node:22-alpine AS runner
+FROM docker.1ms.run/library/node:22-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \

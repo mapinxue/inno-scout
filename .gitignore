@@ -12,6 +12,7 @@ build/
 .DS_Store
 web/node_modules/
 web/.next/
+web/tsconfig.tsbuildinfo
 web/out/
 docs/node_modules/
 docs/.vitepress/dist/

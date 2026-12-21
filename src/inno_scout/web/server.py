@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -10,13 +11,15 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from inno_scout.analyzer import BaseAnalyzer, MockAnalyzer, OpenAIAnalyzer
 from inno_scout.auth import AuthError, AuthService, UserInfo
 from inno_scout.collectors import DEFAULT_COLLECTORS
 from inno_scout.config import AppSettings, PatrolConfig, load_patrol_config
+from inno_scout.contracts import ContractStore, default_playbook
+from inno_scout.contracts.service import ContractReviewService, decode_base64_content
 from inno_scout.models import Observation
 from inno_scout.notifiers import BaseNotifier, FeishuNotifier, WebhookNotifier
 from inno_scout.plugins import (
@@ -41,6 +44,25 @@ from inno_scout.state import StateStore
 class TriggerPatrolRequest(BaseModel):
     dry_run: bool | None = None
     notify_on_ok: bool = False
+
+
+class ContractReviewCreateRequest(BaseModel):
+    title: str = ""
+    filename: str
+    content_base64: str
+    runtime: str = "builtin"
+    project_id: int | None = None
+    callback_url: str = ""
+
+
+class ContractWebhookReviewRequest(BaseModel):
+    title: str = ""
+    filename: str
+    content_base64: str = ""
+    content: str = ""
+    runtime: str = "builtin"
+    project_id: int | None = None
+    callback_url: str = ""
 
 
 class LoginRequest(BaseModel):
@@ -193,6 +215,8 @@ class ServerRuntime:
     project_store: ProjectStore
     runner_store: RunnerStore
     plugin_store: PluginStore
+    contract_store: ContractStore
+    contract_service: ContractReviewService
     planner: ProjectPlanner
     runner: PatrolRunner
     lock: asyncio.Lock
@@ -415,6 +439,8 @@ def create_app(
     )
     planner = ProjectPlanner(app_settings, mock_ai=mock_ai)
     notifiers = _build_notifiers(app_settings)
+    contract_store = ContractStore(app_settings.state_db_path)
+    contract_service = ContractReviewService(app_settings, contract_store, mock_ai=mock_ai)
     runner = PatrolRunner(
         collectors=DEFAULT_COLLECTORS,
         analyzer=analyzer,
@@ -434,6 +460,8 @@ def create_app(
         project_store=project_store,
         runner_store=runner_store,
         plugin_store=plugin_store,
+        contract_store=contract_store,
+        contract_service=contract_service,
         planner=planner,
         runner=runner,
         lock=asyncio.Lock(),
@@ -502,7 +530,8 @@ def create_app(
 
     @app.middleware("http")
     async def verify_internal_token(request: Request, call_next):
-        if internal_token and request.url.path != "/healthz":
+        is_contract_webhook = request.url.path.startswith("/api/contracts/webhook")
+        if internal_token and request.url.path != "/healthz" and not is_contract_webhook:
             provided = request.headers.get("x-internal-token", "")
             if not provided or not hmac.compare_digest(provided, internal_token):
                 return JSONResponse(
@@ -1112,5 +1141,140 @@ def create_app(
             dry_run=body.dry_run,
             notify_on_ok=body.notify_on_ok,
         )
+
+    # === Contract Review Endpoints (合同审查智能体) ===
+
+    @app.get("/api/contracts/runtimes")
+    async def api_contract_runtimes(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        return {"runtimes": runtime.contract_service.runtime_catalog()}
+
+    @app.get("/api/contracts/playbook")
+    async def api_contract_playbook(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        return {"playbook": default_playbook().model_dump(mode="json")}
+
+    @app.get("/api/contracts/reviews")
+    async def api_list_contract_reviews(
+        limit: int = 50,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        records = runtime.contract_store.list_reviews(limit=limit)
+        return {"reviews": [record.model_dump(mode="json") for record in records]}
+
+    @app.post("/api/contracts/reviews")
+    async def api_create_contract_review(
+        req: ContractReviewCreateRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            data = decode_base64_content(req.content_base64)
+            record = runtime.contract_service.create_review(
+                title=req.title,
+                filename=req.filename,
+                data=data,
+                runtime=req.runtime,
+                project_id=req.project_id,
+                callback_url=req.callback_url,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        runtime.contract_service.start_review(record.id)
+        return {"review": record.model_dump(mode="json")}
+
+    @app.get("/api/contracts/reviews/{review_id}")
+    async def api_get_contract_review(
+        review_id: int,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        record = runtime.contract_store.get_review(review_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="审查记录不存在")
+        report = runtime.contract_store.get_report(review_id)
+        return {
+            "review": record.model_dump(mode="json"),
+            "report": report.model_dump(mode="json") if report is not None else None,
+            "audit": runtime.contract_store.list_audit(review_id),
+        }
+
+    @app.get("/api/contracts/reviews/{review_id}/report.md")
+    async def api_contract_report_md(
+        review_id: int,
+        _: UserInfo = Depends(require_user),
+    ) -> Response:
+        data = runtime.contract_store.read_artifact(review_id, "report.md")
+        if data is None:
+            raise HTTPException(status_code=404, detail="报告尚未生成或不存在")
+        return Response(content=data.decode("utf-8"), media_type="text/markdown; charset=utf-8")
+
+    @app.get("/api/contracts/reviews/{review_id}/annotated.docx")
+    async def api_contract_annotated_docx(
+        review_id: int,
+        _: UserInfo = Depends(require_user),
+    ) -> Response:
+        data = runtime.contract_store.read_artifact(review_id, "annotated.docx")
+        if data is None:
+            raise HTTPException(status_code=404, detail="该审查没有批注版 Word（仅 .docx 原件支持，且需审查已完成）")
+        return Response(
+            content=data,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="contract-review-{review_id}.docx"'},
+        )
+
+    @app.get("/api/contracts/reviews/{review_id}/annotated.json")
+    async def api_contract_annotated_json(
+        review_id: int,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        """base64 包装（Next.js 代理以文本透传二进制，前端用这个接口下载 docx）。"""
+        data = runtime.contract_store.read_artifact(review_id, "annotated.docx")
+        if data is None:
+            raise HTTPException(status_code=404, detail="该审查没有批注版 Word（仅 .docx 原件支持，且需审查已完成）")
+        return {
+            "filename": f"contract-review-{review_id}.docx",
+            "media_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "content_base64": base64.b64encode(data).decode("ascii"),
+        }
+
+    @app.delete("/api/contracts/reviews/{review_id}")
+    async def api_delete_contract_review(
+        review_id: int,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, bool]:
+        deleted = runtime.contract_store.delete_review(review_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="审查记录不存在")
+        return {"deleted": True}
+
+    @app.post("/api/contracts/webhook/reviews")
+    async def api_contract_webhook_review(
+        req: ContractWebhookReviewRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        """外部审批流 / OA / 飞书审批 触发的合同审查入口（Bearer isc_xxx）。"""
+        expected = app_settings.contract_webhook_token.strip()
+        if not expected:
+            raise HTTPException(status_code=403, detail="未配置 CONTRACT_WEBHOOK_TOKEN，外部触发入口未启用")
+        provided = request.headers.get("authorization", "")
+        if not provided or not hmac.compare_digest(provided, f"Bearer {expected}"):
+            raise HTTPException(status_code=401, detail="无效的 Webhook Bearer Token")
+        try:
+            if req.content_base64.strip():
+                data = decode_base64_content(req.content_base64)
+            elif req.content.strip():
+                data = req.content.encode("utf-8")
+            else:
+                raise ValueError("content_base64 或 content 不能为空")
+            record = runtime.contract_service.create_review(
+                title=req.title,
+                filename=req.filename,
+                data=data,
+                runtime=req.runtime,
+                project_id=req.project_id,
+                callback_url=req.callback_url,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        runtime.contract_service.start_review(record.id)
+        return {"review": record.model_dump(mode="json")}
+
 
     return app

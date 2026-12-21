@@ -44,6 +44,13 @@ class AppSettings(BaseSettings):
     totp_issuer: str = "inno-scout"
     log_level: str = "INFO"
 
+    # Contract review (合同审查智能体)
+    contract_webhook_token: str = ""
+    contract_engine_timeout_seconds: float = 600.0
+    contract_codex_model: str = ""
+    contract_claude_model: str = ""
+    contract_max_upload_mb: int = 20
+
 
 class HealthCheckConfig(BaseModel):
     enabled: bool = True

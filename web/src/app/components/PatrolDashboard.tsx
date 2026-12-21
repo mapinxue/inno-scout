@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
 import type { Locale, MessageKey } from "@/i18n/messages";
+import { ContractsView } from "./ContractsView";
 import { PluginsView } from "./PluginsView";
 import { ProjectWizard } from "./ProjectWizard";
 import { RunnersView } from "./RunnersView";
@@ -780,6 +781,9 @@ export function PatrolDashboard() {
           onRefresh={() => void loadProjects()}
         />
       )}
+
+      {/* === 视图 0C2: 合同审查智能体工作台 === */}
+      {railSection === "contracts" && <ContractsView />}
 
       {/* === 视图 0D: 管理员用户管理系统 === */}
       {railSection === "users" && user?.role === "admin" && (

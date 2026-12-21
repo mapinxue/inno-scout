@@ -1,27 +1,44 @@
 # Stage 1: build virtual environment with uv
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
+# 镜像源约定：ghcr 走南京大学镜像 (ghcr.nju.edu.cn)，Docker Hub 官方库走 docker.1ms.run
+FROM ghcr.nju.edu.cn/astral-sh/uv:python3.12-bookworm-slim AS builder
 
+# uv.lock 里锁定的是 files.pythonhosted.org 的 URL，--frozen 会跳过索引覆盖，
+# 因此容器内改用清华 PyPI 镜像重新解析（构建阶段产物，不影响仓库里的 uv.lock）
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
-    UV_PYTHON_DOWNLOADS=never
+    UV_PYTHON_DOWNLOADS=never \
+    UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple \
+    UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 
 WORKDIR /app
 
 # 先安装第三方依赖以充分利用 Docker 层缓存
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --no-dev --no-install-project
 
 # 再拷贝源码并安装项目本身
 COPY src ./src
-RUN uv sync --frozen --no-dev
+RUN uv sync --no-dev
 
 
 # Stage 1b: Node.js 22 runtime binary for native TypeScript plugin execution
-FROM node:22-bookworm-slim AS node_runtime
+FROM docker.1ms.run/library/node:22-bookworm-slim AS node_runtime
+
+
+# Stage 1c: Coding Agent CLI engines (Route B: Codex CLI / Claude Code CLI)
+# 使用 npmmirror 镜像源，避免 Docker 构建时拉取 npm 官方源超时
+FROM docker.1ms.run/library/node:22-bookworm-slim AS agent_cli
+
+RUN npm config set registry https://registry.npmmirror.com \
+    && npm install -g @openai/codex @anthropic-ai/claude-code \
+    && CODEX_VERSION=$(node -p "require('/usr/local/lib/node_modules/@openai/codex/package.json').version") \
+    && case "$(uname -m)" in aarch64|arm64) CODEX_PLATFORM=linux-arm64 ;; *) CODEX_PLATFORM=linux-x64 ;; esac \
+    && npm install -g "@openai/codex-${CODEX_PLATFORM}@npm:@openai/codex@${CODEX_VERSION}-${CODEX_PLATFORM}" \
+    && npm cache clean --force
 
 
 # Stage 2: minimal runtime image
-FROM python:3.12-slim-bookworm AS runtime
+FROM docker.1ms.run/library/python:3.12-slim-bookworm AS runtime
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
@@ -30,6 +47,16 @@ ENV PATH="/app/.venv/bin:$PATH" \
 WORKDIR /app
 
 COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
+
+# 路线 B：外部 Coding Agent CLI 引擎（codex / claude），无头调用
+COPY --from=agent_cli /usr/local/lib/node_modules /usr/local/lib/node_modules
+
+# 注意：必须用符号链接而不是 COPY 可执行入口——
+# Docker 的 COPY --from 会把 symlink 解引用成普通文件；codex 入口脚本要靠自身路径
+# 反查 package root 才能解析平台二进制包 @openai/codex-linux-x64。
+RUN ln -sf /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex \
+    && ln -sf /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/local/bin/claude \
+    && chmod +x /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
 
 # 创建非 root 运行用户与持久化目录
 RUN groupadd --system scout && \

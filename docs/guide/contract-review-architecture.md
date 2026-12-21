@@ -107,7 +107,8 @@
 
 ---
 
-## 四、待确认的 v1 落地决策
+## 四、v1 落地决策（已确认，2026-12-21）
 
-1. **v1 默认 Runtime 范围**：先落地内置 PydanticAI 多专家 + 工具闭环 Runtime（同时建好 `BaseContractRuntime` 抽象层），还是 v1 同步接入 Claude Agent SDK / Codex SDK Adapter。
-2. **Word 导出形态**：v1 先输出“带风险批注/修订建议的 `.docx` + Markdown 报告”，还是直接实现原生 Word Track Changes（修订模式红线）。
+1. **Runtime 范围**：v1 落地默认内置 PydanticAI 多专家 + 工具闭环 Runtime（路线 A），并同步建成 `BaseContractRuntime` 抽象层 + 路线 B 的 CLI 引擎适配器（`codex` / `claude_code`，复用 CLI 自定义模型网关，不锁官方模型）。
+2. **Word 导出形态**：v1 输出“带 Word 批注（comment）的 `.docx` + Markdown 报告”；原生 Word Track Changes（修订模式红线）留待 v2。
+3. 实现细节、API、Docker 部署与实测记录见 [合同审查智能体 v1 实现说明](./contract-review-implementation.md)。
