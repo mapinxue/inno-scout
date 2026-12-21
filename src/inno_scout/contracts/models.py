@@ -33,6 +33,7 @@ class OverallRisk(StrEnum):
 
 class ReviewStatus(StrEnum):
     PENDING = "pending"
+    QUEUED = "queued"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"

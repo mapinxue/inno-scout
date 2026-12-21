@@ -247,13 +247,17 @@ class ContractStore:
         path.write_bytes(data)
         return path
 
-    def read_original(self, review_id: int) -> bytes | None:
+    def original_path(self, review_id: int) -> Path | None:
         directory = self.review_dir(review_id)
         if not directory.is_dir():
             return None
-        for path in directory.glob("original.*"):
-            return path.read_bytes()
+        for path in sorted(directory.glob("original.*")):
+            return path
         return None
+
+    def read_original(self, review_id: int) -> bytes | None:
+        path = self.original_path(review_id)
+        return path.read_bytes() if path is not None else None
 
     def write_artifact(self, review_id: int, name: str, data: bytes) -> Path:
         directory = self.review_dir(review_id)

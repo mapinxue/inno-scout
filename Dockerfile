@@ -37,6 +37,10 @@ RUN npm config set registry https://registry.npmmirror.com \
     && npm cache clean --force
 
 
+# Stage 1d: Docker CLI（沙箱容器编排用：控制面通过挂载的 docker.sock 拉起一次性沙箱容器）
+FROM docker.1ms.run/library/docker:27-cli AS docker_cli
+
+
 # Stage 2: minimal runtime image
 FROM docker.1ms.run/library/python:3.12-slim-bookworm AS runtime
 
@@ -47,6 +51,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
 WORKDIR /app
 
 COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
+# 沙箱容器编排：docker CLI（配合 docker-compose 挂载的 /var/run/docker.sock 使用）
+COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
 
 # 路线 B：外部 Coding Agent CLI 引擎（codex / claude），无头调用
 COPY --from=agent_cli /usr/local/lib/node_modules /usr/local/lib/node_modules

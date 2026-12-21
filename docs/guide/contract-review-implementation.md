@@ -209,3 +209,72 @@ SQLite 表：`contract_reviews`（记录、计数、等级、耗时、成本、r
 - **尚未接入飞书卡片通知**（目前只有 Markdown/Word 交付物 + 可选 callback_url）。
 - **Word 为批注（comment）形态**，非原生 Track Changes（修订模式）；含超链接/域代码的复杂段落批注可能退化为整段锚定。
 - 前端工作台目前是单文件视图（上传/列表/详情/下载），尚无审批流按钮与项目维度筛选。
+
+## 十二、沙箱排队与并发轮转（N 个任务 / 最大并发 X）
+
+系统内置一个 **合同审查任务队列 `ReviewScheduler`**：任意多个任务（N）按 FIFO 入队，**同一时刻最多 X 个沙箱槽位在跑**；`docker` 模式下每个槽位对应一个一次性沙箱容器，因此**任何时刻最多只有 X 个沙箱容器在执行**。
+
+### 1. 状态机与队列
+
+```text
+POST /api/contracts/reviews  →  pending  →  queued（入队，返回 queue_position）
+                                            →  running（被某个槽位 sandbox-k 领走）
+                                            →  completed / failed
+```
+
+- `ReviewScheduler`（`contracts/scheduler.py`）：一个 `asyncio.Queue` + **X 个 worker 协程**（槽位 `sandbox-1 … sandbox-X`）。worker 从队列 FIFO 取任务 → 调用 `ContractReviewService.run_review(review_id, slot="sandbox-k")` → 完成后继续取下一个，实现"槽位轮转"；
+- 槽位即并发闸门：**X 个 worker ⇒ 同时执行数 ≤ X**（无需 semaphore）；
+- 审计事件：`queued`（含排队位置/并发上限）、`runtime_started`（含 slot）、`sandbox_container`（容器名 / 镜像 / exit_code / 耗时）、`completed`（含 sandbox 后端与 slot）；
+- **重启恢复**：`resume_from_store()` 在服务启动时把 `pending/queued` 的任务重新入队；上一轮遗留的 `running`（被中断）标记为 `failed` 并写审计；
+- API：`GET /api/contracts/queue` 返回 `{queue: {max_concurrency, running:[{review_id, slot}], queued:[ids], idle_slots}, sandbox: {mode, backend, max_concurrency, volume, image}}`；`POST /api/contracts/reviews`（及 webhook）返回 `queue_position`。
+
+### 2. 沙箱执行模式（每任务一个一次性容器）
+
+`CONTRACT_SANDBOX_MODE`：`auto`（默认：Docker 可用→docker，否则进程内）/ `docker` / `process`。
+
+**docker 模式**（`auto` 下检测到 docker CLI + daemon + 共享卷时启用）：控制面为每个任务执行：
+
+```text
+docker run --rm --name inno-scout-sbx-<review_id>-<rand> \
+  --label inno-scout.sandbox=true --label inno-scout.review-id=<id> \
+  --add-host host.docker.internal:host-gateway \
+  -v <CONTRACT_SANDBOX_VOLUME>:/app/data \
+  [-e LLM_*/ANTHROPIC_*/HTTP(S)_PROXY/MOCK_AI/CONTRACT_*_MODEL ...] \
+  [--memory <CONTRACT_SANDBOX_MEMORY>] [--cpus <CONTRACT_SANDBOX_CPUS>] \
+  <CONTRACT_SANDBOX_IMAGE> contract-sandbox --data-root /app/data \
+    --request /app/data/contracts/review-0001/sandbox_request.json \
+    --result  /app/data/contracts/review-0001/sandbox_result.json
+```
+
+- 沙箱容器内执行 `inno-scout contract-sandbox`：读 `sandbox_request.json` → 读共享卷上的原件 → `compute_review()`（解析 → Runtime 审查 → 确定性锚点校验 → `ReviewReport`）→ 写 `sandbox_result.json`（`{ok, report, index, audit}`）；
+- 控制面回收结果后照常落库 / 生成 `report.md`、`report.json`、`annotated.docx`、`index.json` 并触发回调；沙箱容器 `--rm` 自动销毁；
+- 超时（`CONTRACT_SANDBOX_TIMEOUT_SECONDS`，默认 900s）→ 杀 docker run 客户端并 `docker rm -f` 残留容器；
+- **进程内模式**（`process` 或 docker 不可用时的 auto 兜底）：同一个队列 / 同一 X 上限，只是 `compute_review()` 直接在 scout 进程里跑，不启容器。
+
+**部署前提（compose 已配好）**：scout 挂载 `/var/run/docker.sock`；`group_add: ["0"]` 让非 root 的 scout 用户能访问 socket（Docker Desktop 上 socket 为 root:root 660；Linux 宿主机可改为 docker 组 gid）；`CONTRACT_SANDBOX_VOLUME` 默认 `inno-scout_scout_data`（与 compose 的 `scout_data` 卷同名），容器内未显式配置时还会从 `/proc/self/mountinfo` 自动探测 `/app/data` 的命名卷；镜像用 `CONTRACT_SANDBOX_IMAGE`（默认 `inno-scout:latest`，须与当前运行镜像一致）。
+
+> 安全提示：挂载 docker.sock 等价于把宿主机 Docker 控制权交给 scout 容器（可创建特权容器）——仅在可信环境启用；建议配合 `CONTRACT_SANDBOX_MEMORY` / `CONTRACT_SANDBOX_CPUS` / 超时限制资源，并保持 `:8080` 只在 Docker 内网可达。
+
+### 3. 新增配置（`.env.example` 已含）
+
+| 变量 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `CONTRACT_MAX_CONCURRENT` | 2 | **X：最大并发沙箱数**（= 最多同时执行的审查数 / 最多同时运行的沙箱容器数） |
+| `CONTRACT_SANDBOX_MODE` | auto | `auto` / `docker` / `process` |
+| `CONTRACT_SANDBOX_VOLUME` | (compose 默认 `inno-scout_scout_data`) | 共享卷名（docker 模式） |
+| `CONTRACT_SANDBOX_IMAGE` | inno-scout:latest | 沙箱容器镜像 |
+| `CONTRACT_SANDBOX_MEMORY` / `CONTRACT_SANDBOX_CPUS` | 空 | 单沙箱容器资源限制（如 `1g` / `1.0`） |
+| `CONTRACT_SANDBOX_TIMEOUT_SECONDS` | 900 | 单沙箱容器超时 |
+
+### 4. 实测结果（2026-12-21）
+
+- **X=2，N=6**（docker 模式，`MOCK_AI=true` 规则引擎）：6 个任务全部在独立沙箱容器完成；采样 38 次队列快照，`max_observed_running=2`、`max_observed_queued=4`；槽位只出现 `sandbox-1/sandbox-2`；审计时间区间重叠计算最大并发=2；`queue_position` 序列 `[1,1,1,2,3,4]`（worker 即时取走任务，位置实时变化属正常）；单个沙箱容器耗时约 1.7–1.9s。
+- **X=3，N=6**：`max_observed_running=3`，槽位 `sandbox-1..3`，全部 completed。
+- **真模型**：`runtime=claude_code` 在沙箱容器 `inno-scout-sbx-1-*` 中完成审查（53.3s，15 条风险，15/15 锚点通过，`claude-opus-5-5`），审计链 `uploaded → queued → runtime_started → sandbox_container → parsed → runtime_completed → anchors_validated → completed`。
+- 单测：`tests/test_contracts.py` 新增 4 项（并发上限+FIFO、重启恢复、`run_sandbox_job`、docker 命令拼装），总计 27 passed。
+
+### 5. 已知限制
+
+- docker 沙箱模式下 **Codex 引擎**依赖的本地 `~/.codex` 配置不会挂进沙箱容器（`CODEX_HOME` 路径不同）；如需 Codex + docker 沙箱，请改用 `CONTRACT_SANDBOX_MODE=process`，或等后续支持给沙箱挂载配置卷；`builtin` 与 `claude_code`（环境变量网关）在 docker 沙箱下已实测可用；
+- 队列为进程内内存队列（单实例控制面），无优先级 / 取消 / 重试策略；重启会重排 `pending/queued` 并失败化 `running`；
+- 沙箱容器镜像必须与当前 scout 镜像同版本（默认 `inno-scout:latest`）。

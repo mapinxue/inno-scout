@@ -1,4 +1,4 @@
-export type ContractReviewStatus = "pending" | "running" | "completed" | "failed";
+export type ContractReviewStatus = "pending" | "queued" | "running" | "completed" | "failed";
 export type ContractRiskLevel = "high" | "medium" | "low";
 
 export interface ContractReviewRecord {
@@ -90,4 +90,19 @@ export interface ContractRuntimeInfo {
   detail?: string;
   default?: boolean;
   binary?: string;
+}
+
+export interface ContractQueueSnapshot {
+  max_concurrency: number;
+  running: { review_id: number; slot: string }[];
+  queued: number[];
+  idle_slots: number;
+}
+
+export interface ContractSandboxStatus {
+  mode: string;
+  backend: string;
+  max_concurrency: number;
+  volume: string;
+  image: string;
 }

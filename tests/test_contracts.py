@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -484,6 +485,14 @@ def test_contract_review_api_flow(tmp_path: Path) -> None:
         created = client.post("/api/contracts/reviews", json=payload, headers=headers)
         assert created.status_code == 200, created.text
         review_id = created.json()["review"]["id"]
+        assert created.json()["queue_position"] == 1
+
+        queue_resp = client.get("/api/contracts/queue", headers=headers)
+        assert queue_resp.status_code == 200
+        queue_data = queue_resp.json()
+        assert queue_data["queue"]["max_concurrency"] == 2
+        assert queue_data["sandbox"]["backend"] in {"process", "docker"}
+        assert queue_data["sandbox"]["max_concurrency"] == 2
 
         detail: dict[str, Any] = {}
         for _ in range(100):
@@ -528,3 +537,204 @@ def test_contract_review_api_flow(tmp_path: Path) -> None:
         # 清理
         assert client.delete(f"/api/contracts/reviews/{ext_id}", headers=headers).status_code == 200
         assert client.delete(f"/api/contracts/reviews/{review_id}", headers=headers).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Sandbox queue / scheduler (N 个任务，最大并发 X 个沙箱)
+# ---------------------------------------------------------------------------
+
+
+class _FakeStore:
+    def __init__(self) -> None:
+        self.status: dict[int, Any] = {}
+        self.audits: list[tuple[int, str, dict[str, Any]]] = []
+
+    def update_status(self, review_id: int, status: Any) -> None:
+        self.status[review_id] = status
+
+    def add_audit(self, review_id: int, event: str, payload: dict[str, Any] | None = None) -> None:
+        self.audits.append((review_id, event, payload or {}))
+
+
+class _FakeSchedulerService:
+    def __init__(self, delay: float = 0.03) -> None:
+        self.store = _FakeStore()
+        self.delay = delay
+        self.active = 0
+        self.max_active = 0
+        self.calls: list[tuple[int, str | None]] = []
+
+    async def run_review(self, review_id: int, *, slot: str | None = None) -> None:
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        self.calls.append((review_id, slot))
+        try:
+            await asyncio.sleep(self.delay)
+        finally:
+            self.active -= 1
+
+
+@pytest.mark.asyncio
+async def test_scheduler_enforces_max_concurrency_and_fifo() -> None:
+    from inno_scout.contracts.scheduler import ReviewScheduler
+
+    svc = _FakeSchedulerService(delay=0.03)
+    scheduler = ReviewScheduler(svc, max_concurrency=2)  # type: ignore[arg-type]
+    scheduler.start()
+    try:
+        for review_id in range(1, 6):
+            assert scheduler.enqueue(review_id) == review_id
+        snapshot = scheduler.snapshot()
+        assert snapshot["max_concurrency"] == 2
+        assert snapshot["queued"] == [1, 2, 3, 4, 5]
+
+        for _ in range(300):
+            snap = scheduler.snapshot()
+            if len(svc.calls) == 5 and not snap["running"] and not snap["queued"]:
+                break
+            await asyncio.sleep(0.01)
+
+        assert svc.max_active == 2  # 不超过 X=2 个沙箱并发
+        assert len(svc.calls) == 5
+        assert {rid for rid, _ in svc.calls} == {1, 2, 3, 4, 5}
+        slots = {slot for _, slot in svc.calls}
+        assert slots <= {"sandbox-1", "sandbox-2"}  # 只在 X 个槽位里轮转
+        assert all(slot is not None for _, slot in svc.calls)
+        assert svc.store.status[1].value == "queued"
+        assert sum(1 for _, ev, _ in svc.store.audits if ev == "queued") == 5
+    finally:
+        await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_resume_from_store_requeues_pending_and_fails_stale_running(
+    tmp_path: Path,
+) -> None:
+    from inno_scout.contracts.models import ReviewStatus
+    from inno_scout.contracts.scheduler import ReviewScheduler
+    from inno_scout.contracts.store import ContractStore
+
+    store = ContractStore(tmp_path / "queue.db")
+
+    def _new(title: str) -> int:
+        rec = store.create_review(
+            title=title, filename=f"{title}.txt", source_type="text", file_sha256="x", runtime="builtin"
+        )
+        return rec.id
+
+    pending_id = _new("pending")
+    queued_id = _new("queued")
+    store.update_status(queued_id, ReviewStatus.QUEUED)
+    running_id = _new("running")
+    store.update_status(running_id, ReviewStatus.RUNNING)
+
+    seen: list[tuple[int, str | None]] = []
+
+    class _Svc:
+        def __init__(self) -> None:
+            self.store = store
+
+        async def run_review(self, review_id: int, *, slot: str | None = None) -> None:
+            seen.append((review_id, slot))
+
+    scheduler = ReviewScheduler(_Svc(), max_concurrency=2)  # type: ignore[arg-type]
+    resumed = scheduler.resume_from_store()
+    assert resumed == [pending_id, queued_id]
+    await asyncio.sleep(0.05)
+    assert {rid for rid, _ in seen} == {pending_id, queued_id}
+    assert store.get_review(running_id).status == ReviewStatus.FAILED
+    await scheduler.stop()
+
+
+def test_sandbox_runner_job_produces_report_and_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from inno_scout.contracts.sandbox_job import run_sandbox_job
+
+    monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.setenv("MOCK_AI", "true")
+    data_root = tmp_path / "data"
+    review_dir = data_root / "contracts" / "review-0003"
+    review_dir.mkdir(parents=True)
+    (review_dir / "original.txt").write_text(
+        "技术服务合同\n第一条 付款\n合同签订后 5 个工作日内，甲方支付合同总额的 100% 作为预付款。\n"
+        "第二条 违约责任\n乙方逾期交付的，应按合同总额的 30% 向甲方支付违约金。",
+        encoding="utf-8",
+    )
+    request_path = review_dir / "sandbox_request.json"
+    result_path = review_dir / "sandbox_result.json"
+    request_path.write_text(
+        json.dumps(
+            {
+                "review_id": 3,
+                "title": "技术服务合同",
+                "filename": "contract.txt",
+                "runtime": "builtin",
+                "original_rel": "contracts/review-0003/original.txt",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    exit_code = run_sandbox_job(request_path=request_path, result_path=result_path, data_root=data_root)
+    assert exit_code == 0
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert payload["report"]["review_id"] == 3
+    assert payload["report"]["risks"], "rule engine should surface risks"
+    assert payload["report"]["stats"]["validated"] >= 1
+    assert {ev["event"] for ev in payload["audit"]} >= {"parsed", "runtime_completed", "anchors_validated"}
+    assert payload["index"]["paragraphs"]
+
+    bad_request = review_dir / "bad_request.json"
+    bad_request.write_text(
+        json.dumps(
+            {
+                "review_id": 4,
+                "title": "x",
+                "filename": "x.txt",
+                "runtime": "builtin",
+                "original_rel": "contracts/review-0003/missing.txt",
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_result = review_dir / "bad_result.json"
+    assert run_sandbox_job(request_path=bad_request, result_path=bad_result, data_root=data_root) == 1
+    assert json.loads(bad_result.read_text(encoding="utf-8"))["ok"] is False
+
+
+def test_build_docker_sandbox_command(tmp_path: Path) -> None:
+    from inno_scout.config import AppSettings
+    from inno_scout.contracts.service import ContractReviewService
+    from inno_scout.contracts.store import ContractStore
+
+    settings = AppSettings(
+        state_db_path=tmp_path / "s.db",
+        llm_api_key="",
+        mock_ai=True,
+        contract_sandbox_volume="inno-scout_scout_data",
+        contract_sandbox_image="inno-scout:latest",
+        contract_sandbox_memory="1g",
+        contract_sandbox_cpus="1.0",
+        contract_sandbox_mode="process",
+    )
+    svc = ContractReviewService(settings, ContractStore(settings.state_db_path), mock_ai=True)
+    assert svc.sandbox_backend() == "process"
+    assert svc.sandbox_status()["backend"] == "process"
+
+    cmd = svc.build_docker_sandbox_command(
+        review_id=5,
+        request_rel="contracts/review-0005/sandbox_request.json",
+        result_rel="contracts/review-0005/sandbox_result.json",
+        container_name="inno-scout-sbx-5-abcd1234",
+    )
+    assert cmd[:3] == ["docker", "run", "--rm"]
+    assert cmd[cmd.index("--name") + 1] == "inno-scout-sbx-5-abcd1234"
+    assert "inno-scout.sandbox=true" in cmd and "inno-scout.review-id=5" in cmd
+    assert cmd[cmd.index("-v") + 1] == "inno-scout_scout_data:/app/data"
+    assert cmd[cmd.index("--memory") + 1] == "1g"
+    assert cmd[cmd.index("--cpus") + 1] == "1.0"
+    assert "inno-scout:latest" in cmd
+    assert "contract-sandbox" in cmd
+    assert cmd[cmd.index("--data-root") + 1] == "/app/data"
+    assert cmd[cmd.index("--request") + 1] == "/app/data/contracts/review-0005/sandbox_request.json"
+    assert cmd[cmd.index("--result") + 1] == "/app/data/contracts/review-0005/sandbox_result.json"

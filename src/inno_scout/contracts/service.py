@@ -1,33 +1,56 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
+import contextlib
 import hashlib
+import json
+import os
+import shutil
+import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from inno_scout.config import AppSettings
-from inno_scout.contracts.anchors import assign_risk_ids, validate_risks
 from inno_scout.contracts.models import (
-    OverallRisk,
+    ContractIndex,
     ReviewRecord,
     ReviewReport,
-    ReviewStats,
     ReviewStatus,
     RuntimeKind,
 )
-from inno_scout.contracts.parser import parse_contract
-from inno_scout.contracts.playbook import default_playbook
+from inno_scout.contracts.pipeline import ReviewComputation, compute_review
 from inno_scout.contracts.report import export_annotated_docx, render_markdown
-from inno_scout.contracts.runtime.base import BaseContractRuntime, ContractReviewRequest
 from inno_scout.contracts.runtime.builtin import BuiltinContractRuntime
-from inno_scout.contracts.runtime.external import ExternalCliContractRuntime
 from inno_scout.contracts.store import ContractStore
 from inno_scout.engines import CLI_ENGINE_KINDS, probe_engine
+from inno_scout.engines.proc import run_cli_process
+
+# 透传给沙箱容器的环境变量（模型凭据 / 网关 / 代理 / 模型覆盖等）
+_SANDBOX_ENV_KEYS: tuple[str, ...] = (
+    "LLM_API_KEY",
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "LLM_TIMEOUT_SECONDS",
+    "MOCK_AI",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_MODEL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "CONTRACT_CODEX_MODEL",
+    "CONTRACT_CLAUDE_MODEL",
+    "CONTRACT_ENGINE_TIMEOUT_SECONDS",
+)
 
 
 def detect_source_type(filename: str) -> str:
@@ -51,15 +74,45 @@ def decode_base64_content(content_base64: str) -> bytes:
         raise ValueError("content_base64 不是合法的 base64 内容") from exc
 
 
+def detect_sandbox_volume() -> str:
+    """从 /proc/self/mountinfo 推断 /app/data 挂载的 Docker 命名卷。
+
+    容器内 /app/data 由 compose 命名卷（如 inno-scout_scout_data）挂载时，
+    mountinfo 的挂载源会包含 /volumes/<卷名>/_data；识别出卷名后，
+    控制面拉起沙箱容器时可直接挂同一个卷。
+    """
+    try:
+        for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) <= 9 or parts[4] != "/app/data":
+                continue
+            try:
+                dash = parts.index("-")
+            except ValueError:
+                continue
+            source = parts[dash + 2] if len(parts) > dash + 2 else ""
+            if "/volumes/" in source:
+                tail = source.split("/volumes/", 1)[1]
+                return tail.split("/", 1)[0]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 class ContractReviewService:
-    """合同审查编排服务：解析 → 路由 Runtime → 确定性锚点校验 → 交付物 → 回调。"""
+    """合同审查编排服务：解析 → 路由 Runtime → 确定性锚点校验 → 交付物 → 回调。
+
+    sandbox 模式（auto/docker）：每个审查任务在独立的一次性 Docker 沙箱容器内执行
+    `inno-scout contract-sandbox` 子命令；不可用时退化为进程内 asyncio 执行。
+    并发上限由 ReviewScheduler（X 个槽位）保证。
+    """
 
     def __init__(self, settings: AppSettings, store: ContractStore, *, mock_ai: bool = False) -> None:
         self.settings = settings
         self.store = store
         self.mock_ai = mock_ai
         self._builtin = BuiltinContractRuntime(settings, mock_ai=mock_ai)
-        self._tasks: set[asyncio.Task[Any]] = set()
+        self._docker_ready: bool | None = None
 
     # --- runtimes ---
 
@@ -87,14 +140,196 @@ class ContractReviewService:
             items.append(probe)
         return items
 
-    def _get_runtime(self, kind: str) -> BaseContractRuntime:
-        if kind == RuntimeKind.BUILTIN.value:
-            return self._builtin
-        if kind in CLI_ENGINE_KINDS:
-            return ExternalCliContractRuntime(kind, self.settings)
-        raise ValueError(f"未知的审查引擎: {kind}")
+    # --- sandbox (docker 容器 / 进程内) ---
 
-    # --- create / start ---
+    def _resolve_sandbox_volume(self) -> str:
+        configured = (self.settings.contract_sandbox_volume or "").strip()
+        if configured:
+            return configured
+        detected = detect_sandbox_volume()
+        if detected:
+            return detected
+        return os.environ.get("CONTRACT_SANDBOX_VOLUME", "").strip()
+
+    def _sandbox_image(self) -> str:
+        image = (self.settings.contract_sandbox_image or "").strip()
+        return image or os.environ.get("CONTRACT_SANDBOX_IMAGE", "").strip() or "inno-scout:latest"
+
+    def _docker_sandbox_ready(self) -> bool:
+        """Docker 沙箱是否可用：docker CLI 存在 + daemon 可达 + 能确定共享卷。"""
+        if self._docker_ready is not None:
+            return self._docker_ready
+        ok = False
+        if shutil.which("docker") and self._resolve_sandbox_volume():
+            try:
+                proc = subprocess.run(
+                    ["docker", "info", "--format", "{{.ServerVersion}}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                ok = proc.returncode == 0 and bool((proc.stdout or "").strip())
+            except Exception:  # noqa: BLE001
+                ok = False
+        self._docker_ready = ok
+        return ok
+
+    def sandbox_backend(self) -> str:
+        """解析当前应使用的沙箱后端：'docker'（独立容器）或 'process'（进程内）。"""
+        mode = (self.settings.contract_sandbox_mode or "auto").strip().lower()
+        if mode == "process":
+            return "process"
+        if mode == "docker":
+            if not self._docker_sandbox_ready():
+                raise RuntimeError(
+                    "CONTRACT_SANDBOX_MODE=docker，但 Docker 不可用或无法确定共享卷"
+                    "（需挂载 /var/run/docker.sock 且设置 CONTRACT_SANDBOX_VOLUME）"
+                )
+            return "docker"
+        return "docker" if self._docker_sandbox_ready() else "process"
+
+    def sandbox_status(self) -> dict[str, Any]:
+        """供 API 展示当前沙箱后端/并发配置（不抛异常）。"""
+        mode = (self.settings.contract_sandbox_mode or "auto").strip().lower() or "auto"
+        try:
+            backend = self.sandbox_backend()
+        except Exception:  # noqa: BLE001
+            backend = "process"
+        return {
+            "mode": mode,
+            "backend": backend,
+            "max_concurrency": max(1, int(self.settings.contract_max_concurrent)),
+            "volume": self._resolve_sandbox_volume(),
+            "image": self._sandbox_image(),
+        }
+
+    def _sandbox_env_args(self) -> list[str]:
+        args: list[str] = []
+        for key in _SANDBOX_ENV_KEYS:
+            value = os.environ.get(key)
+            if value:
+                args += ["-e", f"{key}={value}"]
+        if self.mock_ai and not os.environ.get("MOCK_AI"):
+            args += ["-e", "MOCK_AI=true"]
+        return args
+
+    def build_docker_sandbox_command(
+        self,
+        *,
+        review_id: int,
+        request_rel: str,
+        result_rel: str,
+        container_name: str,
+    ) -> list[str]:
+        """构造一次性沙箱容器（docker run）命令。"""
+        volume = self._resolve_sandbox_volume()
+        cmd: list[str] = [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--label",
+            "inno-scout.sandbox=true",
+            "--label",
+            f"inno-scout.review-id={review_id}",
+            "--add-host",
+            "host.docker.internal:host-gateway",
+            "-v",
+            f"{volume}:/app/data",
+            *self._sandbox_env_args(),
+        ]
+        memory = (self.settings.contract_sandbox_memory or "").strip()
+        if memory:
+            cmd += ["--memory", memory]
+        cpus = (self.settings.contract_sandbox_cpus or "").strip()
+        if cpus:
+            cmd += ["--cpus", cpus]
+        cmd += [
+            self._sandbox_image(),
+            "contract-sandbox",
+            "--data-root",
+            "/app/data",
+            "--request",
+            f"/app/data/{request_rel}",
+            "--result",
+            f"/app/data/{result_rel}",
+        ]
+        return cmd
+
+    async def _compute_in_docker_sandbox(
+        self, record: ReviewRecord
+    ) -> tuple[ReviewComputation, dict[str, Any]]:
+        """在独立沙箱容器中执行一次审查计算，并回收 report / index / audit。"""
+        review_id = record.id
+        data_root = self.store.db_path.parent.resolve()
+        review_dir = self.store.review_dir(review_id).resolve()
+        original_path = self.store.original_path(review_id)
+        if original_path is None:
+            raise RuntimeError("找不到合同原件文件")
+
+        rel_dir = review_dir.relative_to(data_root).as_posix()
+        original_rel = original_path.resolve().relative_to(data_root).as_posix()
+        request_rel = f"{rel_dir}/sandbox_request.json"
+        result_rel = f"{rel_dir}/sandbox_result.json"
+        request_path = data_root / request_rel
+        result_path = data_root / result_rel
+        request_path.write_text(
+            json.dumps(
+                {
+                    "review_id": review_id,
+                    "title": record.title,
+                    "filename": record.filename,
+                    "runtime": record.runtime,
+                    "original_rel": original_rel,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        result_path.unlink(missing_ok=True)
+
+        container_name = f"inno-scout-sbx-{review_id}-{uuid.uuid4().hex[:8]}"
+        cmd = self.build_docker_sandbox_command(
+            review_id=review_id,
+            request_rel=request_rel,
+            result_rel=result_rel,
+            container_name=container_name,
+        )
+        timeout_seconds = float(self.settings.contract_sandbox_timeout_seconds)
+        res = await run_cli_process(cmd, timeout_seconds=timeout_seconds)
+        sandbox_meta = {
+            "container": container_name,
+            "image": self._sandbox_image(),
+            "exit_code": res.exit_code,
+            "duration_ms": res.duration_ms,
+            "timed_out": res.timed_out,
+        }
+        if res.timed_out:
+            with contextlib.suppress(Exception):
+                await run_cli_process(
+                    ["docker", "rm", "-f", container_name], timeout_seconds=15
+                )
+            raise RuntimeError(f"沙箱容器超时（>{timeout_seconds:.0f}s）已强制终止")
+
+        payload: dict[str, Any] | None = None
+        if result_path.exists():
+            try:
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                payload = None
+        if payload is None:
+            detail = (res.stderr or res.stdout or "").strip()[-500:]
+            raise RuntimeError(f"沙箱容器未产出结果（exit {res.exit_code}）：{detail}")
+        if not payload.get("ok"):
+            raise RuntimeError(str(payload.get("error") or "沙箱容器执行失败")[:1500])
+
+        report = ReviewReport.model_validate(payload["report"])
+        index = ContractIndex.model_validate(payload.get("index") or {})
+        audit = list(payload.get("audit") or [])
+        return ReviewComputation(report=report, index=index, audit=audit), sandbox_meta
+
+    # --- create ---
 
     def create_review(
         self,
@@ -136,15 +371,10 @@ class ContractReviewService:
         )
         return record
 
-    def start_review(self, review_id: int) -> None:
-        """在后台启动审查任务（API 层调用，不阻塞请求）。"""
-        task = asyncio.create_task(self.run_review(review_id))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-
     # --- main pipeline ---
 
-    async def run_review(self, review_id: int) -> ReviewRecord:
+    async def run_review(self, review_id: int, *, slot: str | None = None) -> ReviewRecord:
+        """执行一个审查任务（由 ReviewScheduler 的某个沙箱槽位调用）。"""
         store = self.store
         record = store.get_review(review_id)
         if record is None:
@@ -152,79 +382,39 @@ class ContractReviewService:
 
         started = time.perf_counter()
         store.update_status(review_id, ReviewStatus.RUNNING)
-        store.add_audit(review_id, "runtime_started", {"runtime": record.runtime})
-
+        store.add_audit(
+            review_id, "runtime_started", {"runtime": record.runtime, "slot": slot or "process"}
+        )
         try:
             original = store.read_original(review_id)
             if original is None:
                 raise RuntimeError("找不到合同原件文件")
 
-            index = parse_contract(record.filename, original)
+            backend = self.sandbox_backend()
+            sandbox_meta: dict[str, Any] | None = None
+            if backend == "docker":
+                comp, sandbox_meta = await self._compute_in_docker_sandbox(record)
+                store.add_audit(review_id, "sandbox_container", sandbox_meta)
+            else:
+                comp = await compute_review(
+                    self.settings,
+                    review_id=review_id,
+                    title=record.title,
+                    filename=record.filename,
+                    original=original,
+                    runtime=record.runtime,
+                    mock_ai=self.mock_ai,
+                )
+
+            for event in comp.audit:
+                store.add_audit(
+                    review_id, str(event.get("event") or "event"), event.get("payload") or {}
+                )
+
+            report = comp.report
+            index = comp.index
             store.write_artifact_json(review_id, "index.json", index.model_dump(mode="json"))
-            store.add_audit(
-                review_id,
-                "parsed",
-                {
-                    "paragraphs": len(index.paragraphs),
-                    "tables": len(index.tables),
-                    "chapters": len(index.chapters),
-                    "definitions": len(index.definitions),
-                    "total_chars": index.total_chars,
-                },
-            )
-
-            playbook = default_playbook()
-            runtime = self._get_runtime(record.runtime)
-            request = ContractReviewRequest(
-                review_id=review_id, title=record.title, index=index, playbook=playbook
-            )
-            outcome = await runtime.review(request)
-            store.add_audit(
-                review_id,
-                "runtime_completed",
-                {
-                    "runtime": outcome.runtime,
-                    "candidates": len(outcome.risks),
-                    "model": outcome.model,
-                    "usage": outcome.usage,
-                    "trace": outcome.trace[:10],
-                },
-            )
-
-            validated, rejected = validate_risks(outcome.risks, index, playbook)
-            ranked = assign_risk_ids(validated, index)
-            overall = OverallRisk.from_risks(ranked)
-            duration_ms = round((time.perf_counter() - started) * 1000, 1)
-
-            stats = ReviewStats(
-                paragraphs=len(index.paragraphs),
-                tables=len(index.tables),
-                rules_in_playbook=len(playbook.rules),
-                candidates=len(outcome.risks),
-                validated=len(ranked),
-                rejected=len(rejected),
-                duration_ms=duration_ms,
-                cost_usd=outcome.cost_usd,
-                input_tokens=int(outcome.usage.get("input_tokens", 0) or 0),
-                output_tokens=int(outcome.usage.get("output_tokens", 0) or 0),
-                model=outcome.model,
-            )
-            report = ReviewReport(
-                review_id=review_id,
-                title=record.title,
-                filename=record.filename,
-                runtime=record.runtime,
-                overall_risk=overall,
-                summary=outcome.summary or "审查完成。",
-                risks=ranked,
-                rejected_risks=rejected,
-                triage=outcome.triage,
-                stats=stats,
-            )
             store.save_report(report)
-            store.add_audit(
-                review_id, "anchors_validated", {"validated": len(ranked), "rejected": len(rejected)}
-            )
 
             md = render_markdown(report, index)
             store.write_artifact(review_id, "report.md", md.encode("utf-8"))
@@ -234,14 +424,21 @@ class ContractReviewService:
                 try:
                     annotated = export_annotated_docx(original, report)
                     store.write_artifact(review_id, "annotated.docx", annotated)
-                    store.add_audit(review_id, "docx_annotated", {"comments": len(ranked)})
+                    store.add_audit(review_id, "docx_annotated", {"comments": len(report.risks)})
                 except Exception as exc:  # noqa: BLE001
                     store.add_audit(review_id, "docx_annotate_failed", {"error": str(exc)[:300]})
 
+            duration_ms = round((time.perf_counter() - started) * 1000, 1)
             store.add_audit(
                 review_id,
                 "completed",
-                {"overall_risk": overall.value, "risks": len(ranked), "duration_ms": duration_ms},
+                {
+                    "overall_risk": report.overall_risk.value,
+                    "risks": len(report.risks),
+                    "duration_ms": duration_ms,
+                    "sandbox": backend,
+                    "slot": slot or "process",
+                },
             )
             refreshed = store.get_review(review_id)
             if record.callback_url:

@@ -51,6 +51,15 @@ class AppSettings(BaseSettings):
     contract_claude_model: str = ""
     contract_max_upload_mb: int = 20
 
+    # 合同审查沙箱排队与并发（X = 最大并发沙箱数）
+    contract_max_concurrent: int = 2
+    contract_sandbox_mode: str = "auto"  # auto | docker | process
+    contract_sandbox_volume: str = ""  # 共享卷名（docker 模式）；留空则自动探测 /app/data 挂载卷
+    contract_sandbox_image: str = ""  # 默认 inno-scout:latest
+    contract_sandbox_memory: str = ""
+    contract_sandbox_cpus: str = ""
+    contract_sandbox_timeout_seconds: float = 900.0
+
 
 class HealthCheckConfig(BaseModel):
     enabled: bool = True

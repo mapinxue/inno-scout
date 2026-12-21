@@ -19,6 +19,7 @@ from inno_scout.auth import AuthError, AuthService, UserInfo
 from inno_scout.collectors import DEFAULT_COLLECTORS
 from inno_scout.config import AppSettings, PatrolConfig, load_patrol_config
 from inno_scout.contracts import ContractStore, default_playbook
+from inno_scout.contracts.scheduler import ReviewScheduler
 from inno_scout.contracts.service import ContractReviewService, decode_base64_content
 from inno_scout.models import Observation
 from inno_scout.notifiers import BaseNotifier, FeishuNotifier, WebhookNotifier
@@ -217,6 +218,7 @@ class ServerRuntime:
     plugin_store: PluginStore
     contract_store: ContractStore
     contract_service: ContractReviewService
+    contract_scheduler: ReviewScheduler
     planner: ProjectPlanner
     runner: PatrolRunner
     lock: asyncio.Lock
@@ -441,6 +443,9 @@ def create_app(
     notifiers = _build_notifiers(app_settings)
     contract_store = ContractStore(app_settings.state_db_path)
     contract_service = ContractReviewService(app_settings, contract_store, mock_ai=mock_ai)
+    contract_scheduler = ReviewScheduler(
+        contract_service, max_concurrency=app_settings.contract_max_concurrent
+    )
     runner = PatrolRunner(
         collectors=DEFAULT_COLLECTORS,
         analyzer=analyzer,
@@ -462,6 +467,7 @@ def create_app(
         plugin_store=plugin_store,
         contract_store=contract_store,
         contract_service=contract_service,
+        contract_scheduler=contract_scheduler,
         planner=planner,
         runner=runner,
         lock=asyncio.Lock(),
@@ -492,6 +498,9 @@ def create_app(
                 except TimeoutError:
                     continue
 
+        runtime.contract_scheduler.start()
+        runtime.contract_scheduler.resume_from_store()
+
         if enable_scheduler:
             scheduler_task = asyncio.create_task(_multi_project_loop())
         try:
@@ -504,6 +513,7 @@ def create_app(
                     await scheduler_task
                 except asyncio.CancelledError:
                     pass
+            await runtime.contract_scheduler.stop()
 
     allowed_origins = [
         origin.strip()
@@ -1152,6 +1162,14 @@ def create_app(
     async def api_contract_playbook(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
         return {"playbook": default_playbook().model_dump(mode="json")}
 
+    @app.get("/api/contracts/queue")
+    async def api_contract_queue(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        """沙箱队列状态：并发上限 X、正在执行的槽位、排队中的任务。"""
+        return {
+            "queue": runtime.contract_scheduler.snapshot(),
+            "sandbox": runtime.contract_service.sandbox_status(),
+        }
+
     @app.get("/api/contracts/reviews")
     async def api_list_contract_reviews(
         limit: int = 50,
@@ -1177,8 +1195,8 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        runtime.contract_service.start_review(record.id)
-        return {"review": record.model_dump(mode="json")}
+        queue_position = runtime.contract_scheduler.enqueue(record.id)
+        return {"review": record.model_dump(mode="json"), "queue_position": queue_position}
 
     @app.get("/api/contracts/reviews/{review_id}")
     async def api_get_contract_review(
@@ -1273,8 +1291,8 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        runtime.contract_service.start_review(record.id)
-        return {"review": record.model_dump(mode="json")}
+        queue_position = runtime.contract_scheduler.enqueue(record.id)
+        return {"review": record.model_dump(mode="json"), "queue_position": queue_position}
 
 
     return app

@@ -15,10 +15,12 @@ import {
 import { useI18n } from "@/i18n/I18nProvider";
 import type {
   ContractAuditItem,
+  ContractQueueSnapshot,
   ContractReviewRecord,
   ContractReviewReport,
   ContractRiskItem,
   ContractRuntimeInfo,
+  ContractSandboxStatus,
 } from "@/types/contracts";
 
 const SEVERITY_BADGE: Record<string, string> = {
@@ -30,6 +32,7 @@ const SEVERITY_BADGE: Record<string, string> = {
 
 const STATUS_BADGE: Record<string, string> = {
   pending: "border-[#e6e4ec] bg-[#f6f5f9] text-[#5f5670]",
+  queued: "border-[#d9c7fb] bg-[#f3ecff] text-[#6d28d9]",
   running: "border-[#c7d9fb] bg-[#eff6ff] text-[#2563eb]",
   completed: "border-[#b7e6c8] bg-[#ecfdf3] text-[#067647]",
   failed: "border-[#f7c6c6] bg-[#fde8e8] text-[#b42318]",
@@ -93,6 +96,11 @@ export function ContractsView() {
   const [runtime, setRuntime] = useState("builtin");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [queueInfo, setQueueInfo] = useState<{
+    queue: ContractQueueSnapshot;
+    sandbox: ContractSandboxStatus;
+  } | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const loadRuntimes = useCallback(async () => {
@@ -124,6 +132,16 @@ export function ContractsView() {
     }
   }, []);
 
+  const loadQueue = useCallback(async () => {
+    try {
+      const resp = await fetch("/api/contracts/queue", { cache: "no-store" });
+      if (!resp.ok) return;
+      setQueueInfo((await resp.json()) as { queue: ContractQueueSnapshot; sandbox: ContractSandboxStatus });
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const loadDetail = useCallback(async (id: number) => {
     setLoadingDetail(true);
     try {
@@ -141,7 +159,8 @@ export function ContractsView() {
   useEffect(() => {
     void loadRuntimes();
     void loadReviews();
-  }, [loadRuntimes, loadReviews]);
+    void loadQueue();
+  }, [loadRuntimes, loadReviews, loadQueue]);
 
   useEffect(() => {
     if (selectedId != null) void loadDetail(selectedId);
@@ -155,9 +174,10 @@ export function ContractsView() {
     const timer = setInterval(() => {
       void loadDetail(selectedId);
       void loadReviews();
+      void loadQueue();
     }, 1500);
     return () => clearInterval(timer);
-  }, [selectedId, detail, loadDetail, loadReviews]);
+  }, [selectedId, detail, loadDetail, loadReviews, loadQueue]);
 
   async function handleUpload() {
     const file = fileRef.current?.files?.[0];
@@ -184,7 +204,13 @@ export function ContractsView() {
       if (!resp.ok) throw new Error(data.detail || "创建审查任务失败");
       setTitle("");
       if (fileRef.current) fileRef.current.value = "";
+      if (typeof data.queue_position === "number" && data.queue_position > 0) {
+        setNotice(isZh ? "已提交，排队第 " + data.queue_position + " 位" : "Queued at position " + data.queue_position);
+      } else {
+        setNotice(null);
+      }
       await loadReviews();
+      await loadQueue();
       setSelectedId(data.review.id);
       await loadDetail(data.review.id);
     } catch (err) {
@@ -290,6 +316,7 @@ export function ContractsView() {
           )}
 
           {error && <div className="mb-2 rounded-md bg-[#fde8e8] px-2 py-1.5 text-[11px] text-[#b42318]">{error}</div>}
+          {notice && <div className="mb-2 rounded-md bg-[#ecfdf3] px-2 py-1.5 text-[11px] text-[#067647]">{notice}</div>}
 
           <button
             type="button"
@@ -301,6 +328,16 @@ export function ContractsView() {
             {busy ? (isZh ? "正在上传…" : "Uploading…") : isZh ? "上传并开始审查" : "Upload & review"}
           </button>
         </div>
+
+        {queueInfo && (
+          <div className="mb-1 mt-3 rounded-lg border border-[#e6e4ec] bg-white px-2.5 py-1.5 text-[10.5px] text-[#5f5670]">
+            <span className="font-semibold text-[#1d1729]">{isZh ? "沙箱槽位" : "Sandbox"}</span>{" "}
+            {isZh ? "并发上限" : "max"} {queueInfo.queue.max_concurrency} ·{" "}
+            {isZh ? "执行中" : "running"} {queueInfo.queue.running.length} ·{" "}
+            {isZh ? "排队中" : "queued"} {queueInfo.queue.queued.length} ·{" "}
+            {queueInfo.sandbox.backend === "docker" ? "docker" : isZh ? "进程内" : "process"}
+          </div>
+        )}
 
         <div className="mb-2 mt-4 flex items-center justify-between">
           <span className="text-[12px] font-semibold text-[#1d1729]">

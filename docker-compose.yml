@@ -11,18 +11,27 @@ services:
         required: false
     environment:
       STATE_DB_PATH: /app/data/scout_state.db
+      # 沙箱排队：最多同时执行 CONTRACT_MAX_CONCURRENT 个审查（docker 模式下即最多 X 个沙箱容器）
+      CONTRACT_SANDBOX_VOLUME: "${CONTRACT_SANDBOX_VOLUME:-inno-scout_scout_data}"
       # 若宿主机通过本地代理访问模型网关（如 Clash 127.0.0.1:7890），在 .env 中设置
       # HTTP_PROXY=http://host.docker.internal:7890 / HTTPS_PROXY=http://host.docker.internal:7890 即可；
       # host.docker.internal 已通过 extra_hosts 映射到宿主机
     # 路线 B：容器内的 codex / claude 需要访问宿主机上的模型网关（如 cc-switch 127.0.0.1:15721）时使用
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # docker.sock 权限：socket 通常为 root:root 660（或 docker 组），给 scout 补充对应组
+    # Docker Desktop 上 socket gid=0，用 ["0"] 即可；Linux 宿主机可改为 docker 组 gid（如 "999"）
+    group_add:
+      - "0"
     # 8080 仅在 Docker 内部网络可见，绝不暴露到宿主机或外部网络
     expose:
       - "8080"
     volumes:
       - ./config:/app/config:ro
       - scout_data:/app/data
+      # 沙箱模式：控制面通过 docker.sock 拉起一次性沙箱容器（挂同一个 scout_data 卷）
+      # 注意：挂 docker.sock 等价于把宿主机 Docker 控制权交给 scout 容器，请仅在可信环境启用
+      - /var/run/docker.sock:/var/run/docker.sock
       # 可选：直接复用宿主机上已配置好的 CLI 模型配置（cc-switch 等写入；${HOME} 替换为你的用户目录）
       # 注意：宿主机 ~/.codex/config.toml 里若 base_url 是 127.0.0.1，容器内需改为 http://host.docker.internal:15721/v1
       # - ${HOME}/.codex:/app/.codex:ro
