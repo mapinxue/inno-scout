@@ -15,9 +15,14 @@
 | 维度 | 路线 A：自建领域 Agent Runtime（基于项目现有 PydanticAI） | 路线 B：接入外部 Coding Agent Runtime（Claude Agent SDK / Codex SDK） |
 | :--- | :--- | :--- |
 | **执行方式** | **确定性编排 + 多专家 Agent + 工具闭环**（查条款、跨条款跳转、查 Playbook、复核定义、写批注） | 将合同原件 + `PLAYBOOK.md` + `docx` 脚本放入隔离沙箱目录，由外部 Agent 自主读文件、跑脚本、改文档 |
-| **模型锁定** | **不锁定**（DeepSeek / OpenAI / Claude / 本地模型均可运行，成本低） | 强绑定 Anthropic / OpenAI 官方模型与账单体系 |
-| **可控性 / 审计** | 极高（条款覆盖率、工具调用轨迹、JSON Schema 100% 受控） | 中（自主性强，但步骤不可预测、偶发偏航、单次成本较高） |
+| **模型切换与兼容** | **原生解耦**（任意 OpenAI/Anthropic 兼容模型均可运行，对模型特性无隐式假设） | **可通过配置文件/环境变量规避官方绑定**（如 Claude 的 `settings.json` / `ANTHROPIC_BASE_URL`，Codex 的 `config.toml` / `model_provider` 接入 DeepSeek、LiteLLM、OpenRouter 或私有模型），但需关注第三方接口对 Tool Calling / Responses API / Prompt Caching 的兼容度 |
+| **可控性 / 审计** | 极高（条款覆盖率、工具调用轨迹、JSON Schema 100% 受控，Token 消耗可预期） | 中（自主性强，但多轮探索步骤不可完全预测、单次 Token 波动较大） |
 | **适用场景** | 标准化/高频企业合同审查、严格按公司 Playbook 逐项过检、审批流快速回调 | 复杂非标合同深度博弈、多份附件交叉核对、复杂 Word XML 直接重写 |
+
+> **关于外部 Runtime 规避模型绑定的说明**：
+> - **Claude Code / Claude Agent SDK**：可通过 `~/.claude/settings.json` 或注入环境变量 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_MODEL`，直接指向 DeepSeek 官方 Anthropic 兼容端点（`https://api.deepseek.com/anthropic`）、LiteLLM、OpenRouter、Bedrock/Vertex 等。
+> - **Codex CLI / Codex SDK**：可通过 `~/.codex/config.toml` 自定义 `model_providers`（指定 `base_url`、`env_key`、`wire_api`）或环境变量，接入任意兼容 OpenAI 协议的模型服务。
+> - 因此，路线 A 与路线 B 的核心差异不在于“能否换模型”，而在于 **“确定性可控编排（低成本、强审计）” vs “开放式沙箱自主执行（高上限、强文件操作）”**。
 
 ### 最终架构决策：控制面与执行引擎解耦
 
