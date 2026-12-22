@@ -65,9 +65,10 @@ RUN ln -sf /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin
     && chmod +x /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
 
 # 创建非 root 运行用户与持久化目录
-# antiword：原生解析旧版 Word 97-2003 (.doc) 文档
+# libreoffice-writer-nogui：无头 LibreOffice Writer，把旧版 .doc / RTF 无损转换为 .docx 再交给 MarkItDown
+# antiword：约 1MB 的轻量兜底，LibreOffice 转换失败时解析旧版 Word 97-2003 (.doc)
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends antiword && \
+    apt-get install -y --no-install-recommends libreoffice-writer-nogui antiword && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --system scout && \
     useradd --system --gid scout --home /app scout && \

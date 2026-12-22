@@ -33,6 +33,19 @@ PLAIN_TEXT_SUFFIXES = {
     ".conf",
 }
 
+# 交给 Microsoft MarkItDown 做高保真 -> Markdown 转换的富文档格式
+MARKITDOWN_SUFFIXES = {
+    ".docx",
+    ".pdf",
+    ".xlsx",
+    ".xls",
+    ".pptx",
+    ".html",
+    ".htm",
+}
+
+SUPPORTED_SUFFIXES = {".doc", *MARKITDOWN_SUFFIXES, *PLAIN_TEXT_SUFFIXES}
+
 KNOWLEDGE_SYSTEM_PROMPT = """你是一名企业知识库整理专家，负责把原始材料蒸馏为结构清晰、可直接被 AI Agent 消费的 Markdown 知识文档。
 
 输出要求（严格遵守）：
@@ -50,7 +63,8 @@ KNOWLEDGE_SYSTEM_PROMPT = """你是一名企业知识库整理专家，负责把
    - ## 规则、红线与约束
    - ## AI 执行指引（面向 AI Agent 的可操作说明）
 4. 忠实保留原文中的事实、数值、配置项、专有名词与约束条款，不臆造、不遗漏关键信息；
-5. 表格、清单与代码片段用标准 Markdown 表达，便于检索与引用。"""
+5. 表格、清单与代码片段用标准 Markdown 表达，便于检索与引用；
+6. 若原始材料已是 Markdown（包含标题、表格、列表、代码块），必须保留其层级结构与表格内容，不得压平或省略关键数据。"""
 
 
 _RTF_SKIP_DESTINATIONS = {
@@ -439,13 +453,41 @@ class KnowledgeExtractor:
         if raw_bytes is None:
             raise ValueError("raw_bytes 与 raw_text 不能同时为空")
         suffix = Path(filename or "").suffix.lower()
-        if suffix == ".docx":
-            return self._extract_docx_bytes(raw_bytes)
+        if suffix in MARKITDOWN_SUFFIXES:
+            text = self._convert_with_markitdown(raw_bytes, suffix)
+            if text:
+                return text
+            if suffix == ".docx":
+                return self._extract_docx_bytes(raw_bytes)
+            if suffix == ".pdf":
+                return self._extract_pdf(raw_bytes)
+            if suffix in {".html", ".htm"}:
+                return _strip_word_html(raw_bytes)
+            return ""
         if suffix == ".doc":
             return self._extract_doc_bytes(raw_bytes)
-        if suffix == ".pdf":
-            return self._extract_pdf(raw_bytes)
         return raw_bytes.decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _convert_with_markitdown(raw_bytes: bytes, suffix: str) -> str:
+        """用 Microsoft MarkItDown 把文档字节转为 Markdown（失败时返回空串由调用方兜底）。"""
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                tmp.write(raw_bytes)
+                tmp_path = tmp.name
+            from markitdown import MarkItDown
+
+            result = MarkItDown(enable_plugins=False).convert(tmp_path)
+            return (result.text_content or "").strip()
+        except Exception:  # noqa: BLE001 - 转换失败由调用方优雅降级
+            return ""
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     @staticmethod
     def _extract_docx_bytes(raw_bytes: bytes) -> str:
@@ -491,19 +533,107 @@ class KnowledgeExtractor:
         return proc.stdout.decode("utf-8", errors="replace").strip()
 
     @classmethod
+    def _convert_docx_bytes_to_markdown(cls, docx_bytes: bytes) -> str:
+        text = cls._convert_with_markitdown(docx_bytes, ".docx")
+        if text:
+            return text
+        try:
+            return cls._extract_docx_bytes(docx_bytes)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @classmethod
+    def _convert_legacy_to_docx_markdown(cls, raw_bytes: bytes, source_suffix: str) -> str:
+        """无损预转换：LibreOffice (`soffice`) / macOS `textutil` 把 .doc/.rtf 转成 .docx 再走 MarkItDown。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            src_path = tmp_path / f"input{source_suffix}"
+            src_path.write_bytes(raw_bytes)
+            out_dir = tmp_path / "out"
+            out_dir.mkdir()
+            docx_path = out_dir / "input.docx"
+
+            soffice = shutil.which("soffice") or shutil.which("libreoffice")
+            if soffice:
+                env = dict(os.environ)
+                env.setdefault("HOME", tmp_dir)
+                try:
+                    subprocess.run(
+                        [
+                            soffice,
+                            "--headless",
+                            "--norestore",
+                            "--convert-to",
+                            "docx",
+                            "--outdir",
+                            str(out_dir),
+                            str(src_path),
+                        ],
+                        capture_output=True,
+                        timeout=60,
+                        env=env,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                if docx_path.is_file():
+                    text = cls._convert_docx_bytes_to_markdown(docx_path.read_bytes())
+                    if text:
+                        return text
+                    docx_path.unlink(missing_ok=True)
+
+            textutil = shutil.which("textutil")
+            if textutil:
+                try:
+                    proc = subprocess.run(
+                        [
+                            textutil,
+                            "-convert",
+                            "docx",
+                            "-output",
+                            str(docx_path),
+                            str(src_path),
+                        ],
+                        capture_output=True,
+                        timeout=60,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    proc = None
+                if proc is not None and proc.returncode == 0 and docx_path.is_file():
+                    text = cls._convert_docx_bytes_to_markdown(docx_path.read_bytes())
+                    if text:
+                        return text
+        return ""
+
+    @classmethod
     def _extract_doc_bytes(cls, raw_bytes: bytes) -> str:
         stripped = raw_bytes.lstrip(b"\xef\xbb\xbf \t\r\n")
         if stripped.startswith(b"PK\x03\x04"):
-            return cls._extract_docx_bytes(raw_bytes)
+            # 实际是 .docx 但被误命名为 .doc
+            text = cls._convert_docx_bytes_to_markdown(raw_bytes)
+            if text:
+                return text
         if stripped.startswith(b"{\\rtf"):
+            text = cls._convert_legacy_to_docx_markdown(raw_bytes, ".rtf")
+            if text:
+                return text
             text = _strip_rtf(raw_bytes)
             if text:
                 return text
         head = stripped[:2048].lower()
         if head.startswith((b"<html", b"<?xml")) or b"<html" in head:
+            text = cls._convert_with_markitdown(raw_bytes, ".html")
+            if text:
+                return text
             text = _strip_word_html(raw_bytes)
             if text:
                 return text
+
+        # 真正的二进制 OLE2 Word 97-2003：优先无损转 .docx -> MarkItDown
+        text = cls._convert_legacy_to_docx_markdown(raw_bytes, ".doc")
+        if text:
+            return text
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
@@ -522,43 +652,12 @@ class KnowledgeExtractor:
                 if text:
                     return text
 
-            soffice = shutil.which("soffice") or shutil.which("libreoffice")
-            if soffice:
-                out_dir = tmp_path / "out"
-                out_dir.mkdir(exist_ok=True)
-                env = dict(os.environ)
-                env.setdefault("HOME", tmp_dir)
-                try:
-                    subprocess.run(
-                        [
-                            soffice,
-                            "--headless",
-                            "--norestore",
-                            "--convert-to",
-                            "txt",
-                            "--outdir",
-                            str(out_dir),
-                            str(doc_path),
-                        ],
-                        capture_output=True,
-                        timeout=60,
-                        env=env,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                out_file = out_dir / "input.txt"
-                if out_file.is_file():
-                    text = out_file.read_bytes().decode("utf-8", errors="replace").strip()
-                    if text:
-                        return text
-
         text = _extract_readable_runs(raw_bytes)
         if text:
             return text
         raise ValueError(
             "无法从 .doc 文件中提取文本：文件可能已损坏或不是有效的 Word 97-2003 文档"
-            "（可安装 antiword / textutil / libreoffice 以提升兼容性）"
+            "（可安装 libreoffice / antiword / textutil 以提升兼容性）"
         )
 
     @staticmethod

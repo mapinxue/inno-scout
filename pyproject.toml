@@ -18,6 +18,7 @@ dependencies = [
     "uvicorn>=0.34.0",
     "python-docx>=1.1.0",
     "pypdf>=5.0.0",
+    "markitdown[docx,pdf,pptx,xlsx]>=0.1.1",
 ]
 
 [project.scripts]

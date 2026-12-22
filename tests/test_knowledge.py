@@ -239,6 +239,43 @@ async def test_extractor_plain_text_md_and_docx(tmp_path: Path) -> None:
         await extractor.extract_to_markdown("empty.txt", raw_text="   ")
 
 
+async def test_extractor_docx_markitdown_preserves_heading_and_table() -> None:
+    extractor = KnowledgeExtractor(AppSettings(mock_ai=True), mock_ai=True)
+
+    _, markdown = await extractor.extract_to_markdown(
+        "服务器手册.docx", raw_bytes=make_docx_bytes(), use_ai=False
+    )
+    _, body = split_frontmatter(markdown)
+    # MarkItDown 保留标题层级与表格 Markdown 结构
+    assert "# 运维手册" in body
+    assert "| 服务 | 负责人 |" in body
+    assert "| order-api | sre-team |" in body
+    assert "| --- | --- |" in body
+    assert "10.0.0.8" in body
+
+
+async def test_extractor_html_markitdown_to_markdown() -> None:
+    extractor = KnowledgeExtractor(AppSettings(mock_ai=True), mock_ai=True)
+    html = (
+        b"<html><body>"
+        b"<h1>Runbook</h1>"
+        b"<p>Restart order-api on 10.0.0.8</p>"
+        b"<ul><li>backup</li><li>deploy</li></ul>"
+        b"</body></html>"
+    )
+
+    slug, markdown = await extractor.extract_to_markdown(
+        "runbook.html", raw_bytes=html, use_ai=False
+    )
+    assert slug == "runbook.md"
+    meta, body = split_frontmatter(markdown)
+    assert meta["source_filename"] == "runbook.html"
+    assert "# Runbook" in body
+    assert "10.0.0.8" in body
+    assert "backup" in body and "deploy" in body
+    assert "<h1>" not in body and "<p>" not in body
+
+
 async def test_extractor_doc_rtf_content() -> None:
     extractor = KnowledgeExtractor(AppSettings(mock_ai=True), mock_ai=True)
 
