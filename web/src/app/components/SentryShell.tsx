@@ -80,9 +80,9 @@ interface SentryShellProps {
 
 const RAIL_ITEMS: { id: RailSection; labelKey: MessageKey; fallbackEn: string; fallbackZh: string; icon: typeof ListChecks; adminOnly?: boolean }[] = [
   { id: "projects", labelKey: "rail.issues", fallbackEn: "Projects", fallbackZh: "项目", icon: FolderKanban },
+  { id: "knowledge", labelKey: "rail.issues", fallbackEn: "Knowledge", fallbackZh: "知识", icon: BookOpen },
   { id: "runners", labelKey: "rail.issues", fallbackEn: "Runners", fallbackZh: "节点", icon: Cpu },
   { id: "plugins", labelKey: "rail.issues", fallbackEn: "Plugins", fallbackZh: "插件", icon: Puzzle },
-  { id: "knowledge", labelKey: "rail.issues", fallbackEn: "Knowledge", fallbackZh: "知识", icon: BookOpen },
   { id: "users", labelKey: "rail.issues", fallbackEn: "Users", fallbackZh: "用户", icon: Users, adminOnly: true },
   { id: "issues", labelKey: "rail.issues", fallbackEn: "Issues", fallbackZh: "问题", icon: ListChecks },
   { id: "explore", labelKey: "rail.explore", fallbackEn: "Explore", fallbackZh: "探索", icon: Compass },
@@ -336,8 +336,8 @@ export function SentryShell({
         </div>
       </aside>
 
-      {/* 2. 可折叠次级侧边栏 */}
-      {sidebarOpen && (
+      {/* 2. 可折叠次级侧边栏（知识面板自带文件夹树，不展示项目管理侧栏） */}
+      {sidebarOpen && railSection !== "knowledge" && (
         <aside className="hidden w-[220px] shrink-0 flex-col border-r border-[#e6e4ec] bg-[#fbfafc] md:flex">
           <div className="flex h-[44px] items-center justify-between border-b border-[#e6e4ec] px-3.5">
             <span className="truncate text-[13px] font-semibold text-[#1d1729]">{sidebarTitle}</span>
@@ -504,7 +504,7 @@ export function SentryShell({
       <div className="flex min-w-0 flex-1 flex-col bg-white">
         <header className="flex h-[44px] shrink-0 items-center justify-between border-b border-[#e6e4ec] bg-white px-4">
           <div className="flex items-center gap-2">
-            {!sidebarOpen && (
+            {!sidebarOpen && railSection !== "knowledge" && (
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
@@ -515,7 +515,7 @@ export function SentryShell({
               </button>
             )}
             <h1 className="text-[14px] font-semibold text-[#1d1729]">{pageTitle}</h1>
-            {activeProject && railSection !== "projects" && (
+            {activeProject && railSection !== "projects" && railSection !== "knowledge" && (
               <span
                 className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
                   activeProject.status === "active"
