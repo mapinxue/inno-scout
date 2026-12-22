@@ -27,7 +27,13 @@ from inno_scout.auth import AuthError, AuthService, UserInfo
 from inno_scout.collectors import DEFAULT_COLLECTORS
 from inno_scout.config import AppSettings, PatrolConfig, load_patrol_config
 from inno_scout.engines import CLI_ENGINE_KINDS, probe_engine
-from inno_scout.knowledge import KnowledgeExtractor, KnowledgeStore
+from inno_scout.knowledge import (
+    KnowledgeExtractor,
+    KnowledgeStore,
+    convert_to_original_markdown,
+    generate_ai_analysis,
+    is_supported_filename,
+)
 from inno_scout.models import Observation
 from inno_scout.notifiers import BaseNotifier, FeishuNotifier, WebhookNotifier
 from inno_scout.plugins import (
@@ -83,6 +89,17 @@ class KnowledgeSaveNoteRequest(BaseModel):
     path: str
     content: str = ""
     new_path: str | None = None
+
+
+class KnowledgeMoveNoteRequest(BaseModel):
+    old_path: str
+    target_folder: str = ""
+    new_name: str = ""
+
+
+class KnowledgeAiAnalysisRequest(BaseModel):
+    path: str
+    content: str = ""
 
 
 class KnowledgeExtractRequest(BaseModel):
@@ -1503,6 +1520,37 @@ def create_app(
 
     # === Knowledge Management Endpoints (Obsidian 风格 Markdown 知识库) ===
 
+    knowledge_tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn_knowledge_task(coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        knowledge_tasks.add(task)
+        task.add_done_callback(knowledge_tasks.discard)
+
+    async def _run_ai_analysis(note_path: str, hint: str) -> None:
+        store = runtime.knowledge_store
+        try:
+            note = store.get_note(note_path)
+            analysis = await generate_ai_analysis(
+                note.source_filename or note.name,
+                note.body or note.content,
+                hint,
+                settings=effective_settings(),
+                mock_ai=mock_ai or runtime.knowledge_extractor.mock_ai,
+            )
+            store.save_ai_analysis(note_path, analysis, status="ready")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 后台任务失败写入 failed 状态
+            try:
+                store.set_ai_status(note_path, "failed", error=str(exc))
+            except Exception:  # noqa: BLE001 - 笔记可能已被删除/移动
+                pass
+
+    def _schedule_ai_analysis(note_path: str, hint: str) -> None:
+        runtime.knowledge_store.set_ai_status(note_path, "running")
+        _spawn_knowledge_task(_run_ai_analysis(note_path, hint))
+
     @app.get("/api/knowledge/tree")
     async def api_knowledge_tree(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
         tree = runtime.knowledge_store.list_tree()
@@ -1590,6 +1638,34 @@ def create_app(
             raise _knowledge_http_error(exc) from exc
         return {"deleted": True}
 
+    @app.post("/api/knowledge/notes/move")
+    async def api_knowledge_move_note(
+        req: KnowledgeMoveNoteRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            note = runtime.knowledge_store.move_note(
+                req.old_path,
+                target_folder=req.target_folder,
+                new_name=req.new_name,
+            )
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"note": note.model_dump(mode="json")}
+
+    @app.put("/api/knowledge/ai-analysis")
+    async def api_knowledge_save_ai_analysis(
+        req: KnowledgeAiAnalysisRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            note = runtime.knowledge_store.save_ai_analysis(
+                req.path, req.content, status="ready"
+            )
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"note": note.model_dump(mode="json")}
+
     @app.post("/api/knowledge/extract")
     async def api_knowledge_extract(
         req: KnowledgeExtractRequest,
@@ -1602,17 +1678,33 @@ def create_app(
             raw_text: str | None = req.raw_text if req.raw_text != "" else None
             if raw_bytes is None and raw_text is None:
                 raise ValueError("content_base64 与 raw_text 不能同时为空")
-            slug, markdown = await runtime.knowledge_extractor.extract_to_markdown(
-                filename=req.filename or "material",
-                raw_bytes=raw_bytes,
-                raw_text=raw_text,
-                hint=req.hint,
-                use_ai=req.use_ai,
-            )
+            filename = req.filename or "material"
+            if raw_bytes is not None and not is_supported_filename(filename):
+                suffix = Path(filename).suffix.lower()
+                raise ValueError(
+                    f"不支持该文件格式 ({suffix or '未知'})，仅支持可转换为 Markdown 的文档"
+                )
+            slug, markdown = convert_to_original_markdown(filename, raw_bytes, raw_text)
             target_name = req.target_name.strip() or slug
             folder = req.folder.strip().strip("/")
             rel_path = f"{folder}/{target_name}" if folder else target_name
             note = runtime.knowledge_store.save_note(rel_path, markdown)
+            if req.use_ai:
+                _schedule_ai_analysis(note.path, req.hint)
+                note = runtime.knowledge_store.get_note(note.path)
+        except (ValueError, OSError) as exc:
+            raise _knowledge_http_error(exc) from exc
+        return {"note": note.model_dump(mode="json")}
+
+    @app.post("/api/knowledge/ai-analysis/trigger")
+    async def api_knowledge_trigger_ai_analysis(
+        req: KnowledgeRefineRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        try:
+            note = runtime.knowledge_store.get_note(req.path)
+            _schedule_ai_analysis(note.path, req.hint)
+            note = runtime.knowledge_store.get_note(note.path)
         except (ValueError, OSError) as exc:
             raise _knowledge_http_error(exc) from exc
         return {"note": note.model_dump(mode="json")}
@@ -1623,13 +1715,9 @@ def create_app(
         _: UserInfo = Depends(require_user),
     ) -> dict[str, Any]:
         try:
-            existing = runtime.knowledge_store.get_note(req.path)
-            refined = await runtime.knowledge_extractor.refine_markdown(
-                existing.content,
-                hint=req.hint,
-                filename=existing.source_filename or existing.name,
-            )
-            note = runtime.knowledge_store.save_note(req.path, refined)
+            note = runtime.knowledge_store.get_note(req.path)
+            _schedule_ai_analysis(note.path, req.hint)
+            note = runtime.knowledge_store.get_note(note.path)
         except (ValueError, OSError) as exc:
             raise _knowledge_http_error(exc) from exc
         return {"note": note.model_dump(mode="json")}

@@ -46,6 +46,17 @@ MARKITDOWN_SUFFIXES = {
 
 SUPPORTED_SUFFIXES = {".doc", *MARKITDOWN_SUFFIXES, *PLAIN_TEXT_SUFFIXES}
 
+
+def is_supported_filename(filename: str) -> bool:
+    """判断文件名后缀是否属于可转换为 Markdown 的受支持格式。"""
+    suffix = Path(filename or "").suffix.lower()
+    return bool(suffix) and suffix in SUPPORTED_SUFFIXES
+
+
+def _unsupported_format_error(filename: str) -> ValueError:
+    suffix = Path(filename or "").suffix.lower()
+    return ValueError(f"不支持该文件格式 ({suffix or '未知'})，仅支持可转换为 Markdown 的文档")
+
 KNOWLEDGE_SYSTEM_PROMPT = """你是一名企业知识库整理专家，负责把原始材料蒸馏为结构清晰、可直接被 AI Agent 消费的 Markdown 知识文档。
 
 输出要求（严格遵守）：
@@ -408,6 +419,259 @@ def deterministic_markdown(
     return render_frontmatter(meta, "\n".join(body_lines))
 
 
+def deterministic_ai_analysis(
+    text: str,
+    *,
+    filename: str = "",
+    title: str = "",
+    hint: str = "",
+) -> str:
+    """无 LLM 时的确定性 AI 分析兜底（仍输出完整四段式分析结构）。"""
+    clean_text = (text or "").strip()
+    points = _derive_key_points(clean_text, limit=8)
+    entities = _extract_entities(clean_text, limit=12)
+    rules = _extract_rules(clean_text, limit=8)
+
+    lines: list[str] = ["## 核心要点摘要", ""]
+    if points:
+        lines.extend(f"- {point}" for point in points)
+    else:
+        lines.append("- 原文内容较短，暂无额外要点提炼。")
+
+    lines.extend(["", "## 关键实体与参数", ""])
+    if entities:
+        lines.extend(f"- {item}" for item in entities)
+    else:
+        lines.append("- 原文未出现明显的结构化实体与参数。")
+
+    lines.extend(["", "## 规则、风险与约束", ""])
+    if rules:
+        lines.extend(f"- {item}" for item in rules)
+    else:
+        lines.append("- 原文未显式声明规则与约束，请以「原文件提取全文」为准。")
+
+    lines.extend(["", "## AI 调用与检索指引", ""])
+    lines.append(f"- 来源文件：{filename or '（未知）'}")
+    if title:
+        lines.append(f"- 文档标题：{title}")
+    if hint.strip():
+        lines.append(f"- 用户提示：{hint.strip()}")
+    keywords = _derive_tags(hint)
+    if title:
+        keywords.insert(0, title)
+    if keywords:
+        lines.append(f"- 检索关键词：{'、'.join(keywords[:8])}")
+    lines.append("- 使用建议：优先阅读本分析获取要点；需要完整细节、原文引用或精确参数时，检索「原文件提取全文」。")
+    lines.append("- 注意：本分析为自动生成，涉及关键决策或高风险操作时请核对原文件。")
+    return "\n".join(lines).strip()
+
+
+_ENTITY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"https?://[^\s)\]}>，。；;\"']+"),
+    re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
+    re.compile(r"`([^`\n]{1,80})`"),
+    re.compile(r"(?<![\w/])(?:/[A-Za-z0-9_.-]+){1,}/?"),
+    re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)+\b"),
+    re.compile(r"\b\d+(?:\.\d+)?\s?(?:%|GB|MB|KB|ms|s|天|年|个月|小时|分钟|元|万元|次|个)"),
+)
+
+_RULE_LINE_RE = re.compile(
+    r"(禁止|不得|必须|应当|应|须|红线|风险|约束|注意|限制|要求|合规|责任|"
+    r"must|never|shall|should|required|do not|don't|prohibit|forbid)",
+    re.IGNORECASE,
+)
+
+
+def _extract_entities(text: str, limit: int = 12) -> list[str]:
+    results: list[str] = []
+    seen: set[str] = set()
+    for pattern in _ENTITY_PATTERNS:
+        for match in pattern.finditer(text):
+            value = (match.group(1) if match.groups() else match.group(0)).strip()
+            if len(value) < 2 or value in seen:
+                continue
+            seen.add(value)
+            results.append(value)
+            if len(results) >= limit:
+                return results
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "|", "---")):
+            continue
+        if "：" in line or ":" in line:
+            sep = "：" if "：" in line else ":"
+            key = line.split(sep, 1)[0].strip()
+            if 2 <= len(key) <= 40 and key not in seen:
+                seen.add(key)
+                results.append(line[:120])
+                if len(results) >= limit:
+                    return results
+    return results
+
+
+def _extract_rules(text: str, limit: int = 8) -> list[str]:
+    results: list[str] = []
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("---", "|")) or line.startswith("#"):
+            continue
+        if "AI 调用与检索指引" in line or "原文件提取全文" in line:
+            continue
+        if _RULE_LINE_RE.search(line):
+            cleaned = re.sub(r"^[-*+•]\s*", "", line).strip()
+            if 4 <= len(cleaned) <= 220 and cleaned not in seen:
+                seen.add(cleaned)
+                results.append(cleaned)
+                if len(results) >= limit:
+                    break
+    return results
+
+
+def _extract_original_text(raw_bytes: bytes, suffix: str) -> str:
+    """把上传文件无损转换为原始 Markdown 正文（MarkItDown 优先）。"""
+    if suffix in MARKITDOWN_SUFFIXES:
+        text = KnowledgeExtractor._convert_with_markitdown(raw_bytes, suffix)
+        if text:
+            return text
+        if suffix == ".docx":
+            return KnowledgeExtractor._extract_docx_bytes(raw_bytes)
+        if suffix == ".pdf":
+            return KnowledgeExtractor._extract_pdf(raw_bytes)
+        if suffix in {".html", ".htm"}:
+            return _strip_word_html(raw_bytes)
+        return ""
+    if suffix == ".doc":
+        return KnowledgeExtractor._extract_doc_bytes(raw_bytes)
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw_bytes.decode("utf-8", errors="replace")
+
+
+def convert_to_original_markdown(
+    filename: str,
+    raw_bytes: bytes | None,
+    raw_text: str | None,
+) -> tuple[str, str]:
+    """文件 -> 原始 Markdown（仅加 frontmatter，不做 AI 改写），返回 (建议文件名.md, 内容)。"""
+    filename = filename or ""
+    suffix = Path(filename).suffix.lower()
+    if raw_bytes is None and (raw_text is None or raw_text == ""):
+        raise ValueError("raw_bytes 与 raw_text 不能同时为空")
+    if raw_bytes is not None:
+        if not is_supported_filename(filename):
+            raise _unsupported_format_error(filename)
+        text = _extract_original_text(raw_bytes, suffix)
+    else:
+        text = raw_text or ""
+    if not text.strip():
+        raise ValueError("未能从材料中提取到文本内容")
+
+    title = _default_title(filename)
+    body = text.strip()
+    if suffix in {".md", ".markdown"}:
+        existing_meta, existing_body = split_frontmatter(text)
+        if existing_body.strip():
+            body = existing_body.strip()
+        meta_title = str(existing_meta.get("title") or "").strip()
+        if meta_title:
+            title = meta_title
+    meta: dict[str, Any] = {
+        "title": title,
+        "source_filename": filename,
+        "ai_extracted": False,
+        "updated_at": _now_iso(),
+    }
+    return _slugify_filename(filename), render_frontmatter(meta, body)
+
+
+AI_ANALYSIS_SYSTEM_PROMPT = """你是一名企业知识库分析专家，负责为 AI Agent 与人工复核提炼一份结构化的「AI 分析」文档。
+
+输出要求（严格遵守）：
+1. 只输出 Markdown 正文，不要输出 YAML frontmatter、额外解释或代码围栏；
+2. 必须依次包含以下四个二级标题章节：
+   - ## 核心要点摘要
+   - ## 关键实体与参数
+   - ## 规则、风险与约束
+   - ## AI 调用与检索指引
+3. 使用简洁的 Markdown 列表表达，忠实于原文事实、数值、配置项与专有名词，不臆造、不遗漏关键约束；
+4. 「AI 调用与检索指引」需说明该文档适合被 AI 在什么场景引用、检索哪些关键词、以及调用时需注意的边界。"""
+
+
+async def _llm_ai_analysis(
+    source_text: str,
+    *,
+    filename: str,
+    title: str,
+    hint: str,
+    settings: AppSettings,
+) -> str:
+    from pydantic_ai import Agent
+
+    chat_model = build_chat_model(
+        api_key=settings.llm_api_key,
+        base_url=settings.llm_base_url,
+        model=settings.llm_model,
+        timeout_seconds=settings.llm_timeout_seconds,
+    )
+    agent = Agent(
+        model=chat_model,
+        output_type=str,
+        instructions=AI_ANALYSIS_SYSTEM_PROMPT,
+        retries=1,
+        model_settings={"temperature": 0.2},
+    )
+    prompt_lines = [
+        f"来源文件名：{filename or '(未知)'}",
+        f"文档标题：{title}",
+        f"用户提示：{hint.strip() or '（无）'}",
+        "",
+        "原始 Markdown 全文：",
+        source_text.strip(),
+    ]
+    result = await agent.run("\n".join(prompt_lines))
+    raw_output = _strip_code_fence(str(result.output or ""))
+    _llm_meta, llm_body = split_frontmatter(raw_output)
+    if _llm_meta and llm_body.strip():
+        raw_output = llm_body.strip()
+    if not raw_output.strip():
+        raise ValueError("LLM 返回内容为空")
+    return raw_output.strip()
+
+
+async def generate_ai_analysis(
+    filename: str,
+    original_md: str,
+    hint: str = "",
+    *,
+    settings: AppSettings | None = None,
+    mock_ai: bool = False,
+) -> str:
+    """为原始 Markdown 生成结构化 AI 分析；未配置 LLM 时使用确定性兜底。"""
+    meta, body = split_frontmatter(original_md or "")
+    source_text = body.strip() or (original_md or "").strip()
+    if not source_text:
+        raise ValueError("笔记内容为空，无法生成 AI 分析")
+    title = str(meta.get("title") or "").strip() or _default_title(filename)
+
+    current = settings or AppSettings()
+    is_mock = (
+        mock_ai
+        or bool(getattr(current, "mock_ai", False))
+        or not bool(current.llm_api_key.strip())
+    )
+    if is_mock:
+        return deterministic_ai_analysis(source_text, filename=filename, title=title, hint=hint)
+    return await _llm_ai_analysis(
+        source_text,
+        filename=filename,
+        title=title,
+        hint=hint,
+        settings=current,
+    )
+
+
 class KnowledgeExtractor:
     """把上传的原始材料（Word / PDF / 纯文本）提取并蒸馏为 AI-Ready Markdown。"""
 
@@ -453,6 +717,8 @@ class KnowledgeExtractor:
         if raw_bytes is None:
             raise ValueError("raw_bytes 与 raw_text 不能同时为空")
         suffix = Path(filename or "").suffix.lower()
+        if not is_supported_filename(filename):
+            raise _unsupported_format_error(filename)
         if suffix in MARKITDOWN_SUFFIXES:
             text = self._convert_with_markitdown(raw_bytes, suffix)
             if text:

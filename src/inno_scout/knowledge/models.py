@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+AIStatus = Literal["idle", "pending", "running", "ready", "failed"]
+
 
 class KnowledgeNode(BaseModel):
     """知识库目录树节点：纯文件夹 + Markdown 笔记（无“知识库”实体）。"""
@@ -16,6 +18,8 @@ class KnowledgeNode(BaseModel):
     tags: list[str] = Field(default_factory=list)
     source_filename: str = ""
     ai_extracted: bool = False
+    ai_status: AIStatus = "idle"
+    has_ai_analysis: bool = False
     size_bytes: int = 0
     updated_at: str = ""
     children: list[KnowledgeNode] = Field(default_factory=list)
@@ -36,6 +40,11 @@ class KnowledgeNote(BaseModel):
     body: str  # 去掉 frontmatter 后的 Markdown 正文
     updated_at: str
     size_bytes: int
+    ai_status: AIStatus = "idle"
+    ai_analysis: str = ""
+    ai_updated_at: str = ""
+    ai_error: str = ""
+    ai_path: str = ""  # 相对路径，如 .ai/ops/prod.md（存在分析时）
 
 
 class KnowledgeMountSummary(BaseModel):

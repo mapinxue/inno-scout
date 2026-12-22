@@ -1,5 +1,7 @@
 export type KnowledgeNodeKind = "folder" | "file";
 
+export type AiAnalysisStatus = "idle" | "pending" | "running" | "ready" | "failed";
+
 export interface KnowledgeNode {
   name: string;
   path: string;
@@ -12,6 +14,8 @@ export interface KnowledgeNode {
   size_bytes: number;
   updated_at: string;
   children: KnowledgeNode[];
+  ai_status?: AiAnalysisStatus;
+  has_ai_analysis?: boolean;
 }
 
 export interface KnowledgeNote {
@@ -27,6 +31,11 @@ export interface KnowledgeNote {
   body: string;
   updated_at: string;
   size_bytes: number;
+  ai_status?: AiAnalysisStatus;
+  ai_analysis?: string;
+  ai_updated_at?: string;
+  ai_error?: string;
+  ai_path?: string;
 }
 
 export interface KnowledgeTreeResponse {

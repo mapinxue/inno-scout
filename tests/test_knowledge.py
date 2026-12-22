@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -633,8 +634,11 @@ def test_knowledge_api_endpoints(tmp_path: Path) -> None:
         assert docx_note["path"] == "ops/docs/server-manual.md"
         assert docx_note["source_filename"] == "服务器手册.docx"
         assert docx_note["ai_extracted"] is False
-        assert "## 摘要" in docx_note["body"]
+        assert "# 运维手册" in docx_note["body"]
         assert "10.0.0.8" in docx_note["body"]
+        # use_ai=False 不触发 AI 分析
+        assert docx_note["ai_status"] == "idle"
+        assert docx_note["ai_analysis"] == ""
 
         extract_text = client.post(
             "/api/knowledge/extract",
@@ -823,3 +827,228 @@ def test_project_api_with_knowledge_mounts(tmp_path: Path) -> None:
         assert refreshed is not None
         ctx = runtime.resolve_knowledge_context(refreshed.knowledge_mounts)
         assert "### [Knowledge: ops/servers/prod.md]" in ctx
+
+
+# ---------------------------------------------------------------------------
+# Knowledge Management v2: strict format validation, AI sidecar, move, mounts
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_ai(client: Any, headers: dict[str, str], path: str, timeout: float = 5.0) -> Any:
+    deadline = time.time() + timeout
+    last: Any = None
+    while time.time() < deadline:
+        resp = client.get("/api/knowledge/notes", params={"path": path}, headers=headers)
+        assert resp.status_code == 200, resp.text
+        last = resp.json()["note"]
+        if last["ai_status"] in {"ready", "failed"}:
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"AI 分析未在超时时间内完成: {last}")
+
+
+def test_knowledge_extract_rejects_unsupported_formats(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _login(client)
+        for filename in ["photo.png", "video.mp4", "archive.zip"]:
+            resp = client.post(
+                "/api/knowledge/extract",
+                json={
+                    "filename": filename,
+                    "content_base64": base64.b64encode(b"not-a-document").decode("ascii"),
+                    "folder": "ops",
+                },
+                headers=headers,
+            )
+            assert resp.status_code == 400, resp.text
+            assert "不支持该文件格式" in resp.json()["detail"]
+        assert client.get("/api/knowledge/tree", headers=headers).json()["total_files"] == 0
+
+    extractor = KnowledgeExtractor(AppSettings(mock_ai=True), mock_ai=True)
+    with pytest.raises(ValueError, match="不支持该文件格式"):
+        extractor.extract_text("photo.png", raw_bytes=b"xxxx")
+
+
+def test_knowledge_extract_fast_original_md_and_background_ai(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _login(client)
+        resp = client.post(
+            "/api/knowledge/extract",
+            json={
+                "filename": "服务器手册.docx",
+                "content_base64": base64.b64encode(make_docx_bytes()).decode("ascii"),
+                "folder": "ops/docs",
+                "hint": "运维",
+                "target_name": "server-manual",
+            },
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        note = resp.json()["note"]
+        # 原始 Markdown 全文立刻可用（未经过 AI 改写）
+        assert note["path"] == "ops/docs/server-manual.md"
+        assert note["source_filename"] == "服务器手册.docx"
+        assert "# 运维手册" in note["body"]
+        assert "| order-api | sre-team |" in note["body"]
+        assert note["ai_status"] in {"running", "pending", "ready"}
+
+        ready = _wait_for_ai(client, headers, "ops/docs/server-manual.md")
+        assert ready["ai_status"] == "ready"
+        assert ready["ai_path"] == ".ai/ops/docs/server-manual.md"
+        assert "## 核心要点摘要" in ready["ai_analysis"]
+        assert "## 关键实体与参数" in ready["ai_analysis"]
+        assert "## 规则、风险与约束" in ready["ai_analysis"]
+        assert "## AI 调用与检索指引" in ready["ai_analysis"]
+        assert "10.0.0.8" in ready["body"]
+
+        # 关联 sidecar 文件真实存在于 .ai/ 下
+        sidecar = app.state.runtime.knowledge_store.root_dir / ".ai/ops/docs/server-manual.md"
+        assert sidecar.is_file()
+        assert "source_note: ops/docs/server-manual.md" in sidecar.read_text(encoding="utf-8")
+
+        tree = client.get("/api/knowledge/tree", headers=headers).json()
+        assert tree["total_files"] == 1
+
+        def _find_file(nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
+            for node in nodes:
+                if node["kind"] == "file":
+                    return node
+                found = _find_file(node["children"])
+                if found:
+                    return found
+            return None
+
+        file_node = _find_file(tree["tree"])
+        assert file_node is not None
+        assert file_node["ai_status"] == "ready"
+        assert file_node["has_ai_analysis"] is True
+
+
+def test_knowledge_ai_analysis_edit_move_and_mounts(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    app = _make_app(tmp_path)
+    runtime = app.state.runtime
+    with TestClient(app) as client:
+        headers = _login(client)
+        client.post(
+            "/api/knowledge/extract",
+            json={
+                "filename": "runbook.txt",
+                "raw_text": "生产服务器 10.0.0.8 运行 order-api。\n红线：禁止直接修改生产数据库。",
+                "folder": "ops",
+                "use_ai": False,
+                "target_name": "runbook",
+            },
+            headers=headers,
+        )
+        path = "ops/runbook.md"
+
+        # PUT /api/knowledge/ai-analysis 编辑分析内容并持久化
+        edited = client.put(
+            "/api/knowledge/ai-analysis",
+            json={"path": path, "content": "## 核心要点摘要\n\n- 人工修订后的 AI 分析"},
+            headers=headers,
+        )
+        assert edited.status_code == 200, edited.text
+        note = edited.json()["note"]
+        assert note["ai_status"] == "ready"
+        assert note["ai_analysis"] == "## 核心要点摘要\n\n- 人工修订后的 AI 分析"
+        assert note["ai_path"] == ".ai/ops/runbook.md"
+        assert note["ai_updated_at"]
+
+        fetched = client.get("/api/knowledge/notes", params={"path": path}, headers=headers).json()
+        assert fetched["note"]["ai_analysis"] == note["ai_analysis"]
+
+        # POST /api/knowledge/ai-analysis/trigger 触发后台重新分析
+        triggered = client.post(
+            "/api/knowledge/ai-analysis/trigger",
+            json={"path": path, "hint": "重点看红线"},
+            headers=headers,
+        )
+        assert triggered.status_code == 200, triggered.text
+        assert triggered.json()["note"]["ai_status"] in {"running", "pending", "ready"}
+        ready = _wait_for_ai(client, headers, path)
+        assert ready["ai_status"] == "ready"
+        assert "## AI 调用与检索指引" in ready["ai_analysis"]
+
+        # resolve_mounts 同时包含 AI 分析与原始 Markdown
+        summary = runtime.knowledge_store.resolve_mounts([path])
+        assert summary.file_count == 1
+        ctx = summary.context_markdown
+        assert "### [Knowledge: ops/runbook.md]" in ctx
+        assert "#### AI 提炼要点与分析 (linked: .ai/ops/runbook.md)" in ctx
+        assert ready["ai_analysis"].strip() in ctx
+        assert "#### 原文件提取全文" in ctx
+        assert "10.0.0.8" in ctx
+        assert "禁止直接修改生产数据库" in ctx
+        assert ctx.index("AI 提炼要点与分析") < ctx.index("原文件提取全文")
+
+        # POST /api/knowledge/notes/move 同时移动 .md 与 .ai sidecar
+        moved = client.post(
+            "/api/knowledge/notes/move",
+            json={"old_path": path, "target_folder": "ops/archive", "new_name": "runbook-v2"},
+            headers=headers,
+        )
+        assert moved.status_code == 200, moved.text
+        moved_note = moved.json()["note"]
+        assert moved_note["path"] == "ops/archive/runbook-v2.md"
+        assert moved_note["ai_status"] == "ready"
+        assert moved_note["ai_path"] == ".ai/ops/archive/runbook-v2.md"
+        assert moved_note["ai_analysis"] == ready["ai_analysis"].strip()
+
+        root = runtime.knowledge_store.root_dir
+        assert (root / "ops/archive/runbook-v2.md").is_file()
+        assert not (root / "ops/runbook.md").exists()
+        assert (root / ".ai/ops/archive/runbook-v2.md").is_file()
+        assert not (root / ".ai/ops/runbook.md").exists()
+        sidecar_text = (root / ".ai/ops/archive/runbook-v2.md").read_text(encoding="utf-8")
+        assert "source_note: ops/archive/runbook-v2.md" in sidecar_text
+
+        # 删除笔记时清理 sidecar
+        deleted = client.delete(
+            "/api/knowledge/notes", params={"path": "ops/archive/runbook-v2.md"}, headers=headers
+        )
+        assert deleted.status_code == 200
+        assert not (root / ".ai/ops/archive/runbook-v2.md").exists()
+
+
+def test_store_sidecar_kept_in_sync_on_rename_and_delete_folder(tmp_path: Path) -> None:
+    store = KnowledgeStore(tmp_path / "vault")
+    store.save_note("ops/prod.md", "# prod\n\n10.0.0.8")
+    store.save_ai_analysis("ops/prod.md", "## 核心要点摘要\n\n- prod 分析")
+    assert store.get_note("ops/prod.md").ai_path == ".ai/ops/prod.md"
+
+    # save_note 重命名同步移动 sidecar
+    store.save_note("ops/prod.md", "# prod v2\n", new_path="ops/prod-v2.md")
+    assert not (store.root_dir / ".ai/ops/prod.md").exists()
+    moved_note = store.get_note("ops/prod-v2.md")
+    assert moved_note.ai_status == "ready"
+    assert "prod 分析" in moved_note.ai_analysis
+    assert moved_note.ai_path == ".ai/ops/prod-v2.md"
+
+    # set_ai_status 保留已有分析正文
+    store.set_ai_status("ops/prod-v2.md", "running")
+    running = store.get_note("ops/prod-v2.md")
+    assert running.ai_status == "running"
+    assert "prod 分析" in running.ai_analysis
+
+    # rename_folder 同步移动 .ai 子树
+    store.rename_folder("ops", "infra")
+    assert (store.root_dir / ".ai/infra/prod-v2.md").is_file()
+    assert not (store.root_dir / ".ai/ops").exists()
+    renamed_note = store.get_note("infra/prod-v2.md")
+    assert renamed_note.ai_path == ".ai/infra/prod-v2.md"
+    assert "prod 分析" in renamed_note.ai_analysis
+
+    # delete_folder(recursive) 清理 sidecar
+    store.delete_folder("infra", recursive=True)
+    assert not (store.root_dir / ".ai/infra").exists()
+    assert store.get_ai_analysis("infra/prod-v2.md")["ai_status"] == "idle"
+

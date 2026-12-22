@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import tempfile
 from contextlib import suppress
 from datetime import UTC, date, datetime
@@ -10,7 +11,17 @@ from typing import Any
 
 import yaml
 
-from inno_scout.knowledge.models import KnowledgeMountSummary, KnowledgeNode, KnowledgeNote
+from inno_scout.knowledge.models import (
+    KnowledgeMountSummary,
+    KnowledgeNode,
+    KnowledgeNote,
+)
+
+_VALID_AI_STATUSES: set[str] = {"idle", "pending", "running", "ready", "failed"}
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
 
 _FRONTMATTER_RE = re.compile(
     r"^\ufeff?---[ \t]*\r?\n(.*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)",
@@ -175,6 +186,8 @@ class KnowledgeStore:
             size_bytes = path.stat().st_size
         except OSError:
             size_bytes = len(content.encode("utf-8"))
+        ai = self.get_ai_analysis(rel)
+        status = ai["ai_status"]
         return KnowledgeNode(
             name=path.name,
             path=rel,
@@ -184,6 +197,8 @@ class KnowledgeStore:
             tags=normalized["tags"],
             source_filename=normalized["source_filename"],
             ai_extracted=normalized["ai_extracted"],
+            ai_status=status if status in _VALID_AI_STATUSES else "idle",
+            has_ai_analysis=bool(ai["ai_analysis"].strip()),
             size_bytes=size_bytes,
             updated_at=normalized["updated_at"] or _mtime_iso(path),
         )
@@ -247,6 +262,8 @@ class KnowledgeStore:
             raise ValueError(f"目标路径已存在: {new_rel}")
         new_target.parent.mkdir(parents=True, exist_ok=True)
         old_target.rename(new_target)
+        self._move_sidecar(old_rel, new_rel)
+        self._sync_sidecar_sources(new_rel)
         return self._folder_node(new_target, new_rel)
 
     def delete_folder(self, rel_path: str, recursive: bool = False) -> None:
@@ -259,11 +276,188 @@ class KnowledgeStore:
         if any(target.iterdir()):
             if not recursive:
                 raise ValueError("文件夹非空；如需删除请设置 recursive=true")
-            import shutil
-
             shutil.rmtree(target)
         else:
             target.rmdir()
+        self._delete_sidecar_tree(normalized)
+
+    # --- ai analysis sidecars (.ai/<note_rel_path>) ---
+
+    def _sidecar_path(self, rel_path: str) -> Path:
+        return self._resolve_fs(f".ai/{rel_path}")
+
+    def _read_sidecar(self, rel_path: str) -> tuple[Path, dict[str, Any], str]:
+        normalized = _normalize_note_path(rel_path)
+        sidecar = self._sidecar_path(normalized)
+        if not sidecar.is_file():
+            return sidecar, {}, ""
+        try:
+            raw = sidecar.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return sidecar, {}, ""
+        meta, body = split_frontmatter(raw)
+        return sidecar, meta, body
+
+    def _write_sidecar(
+        self,
+        rel_path: str,
+        *,
+        status: str,
+        analysis: str,
+        updated_at: str = "",
+        error: str = "",
+    ) -> Path:
+        normalized = _normalize_note_path(rel_path)
+        if status not in _VALID_AI_STATUSES:
+            raise ValueError(f"非法的 AI 分析状态: {status}")
+        sidecar = self._sidecar_path(normalized)
+        meta = {
+            "source_note": normalized,
+            "ai_status": status,
+            "ai_updated_at": updated_at,
+            "ai_error": error,
+        }
+        _atomic_write(sidecar, render_frontmatter(meta, analysis))
+        return sidecar
+
+    def get_ai_analysis(self, rel_path: str) -> dict[str, Any]:
+        """读取笔记关联的 AI 分析 sidecar（`.ai/<rel_path>`）。"""
+        normalized = _normalize_note_path(rel_path)
+        sidecar, meta, body = self._read_sidecar(normalized)
+        if not sidecar.is_file():
+            return {
+                "ai_status": "idle",
+                "ai_analysis": "",
+                "ai_updated_at": "",
+                "ai_error": "",
+                "ai_path": "",
+            }
+        raw_status = str(meta.get("ai_status") or "").strip()
+        analysis = body.strip()
+        if raw_status not in _VALID_AI_STATUSES:
+            raw_status = "ready" if analysis else "idle"
+        raw_updated = meta.get("ai_updated_at")
+        if isinstance(raw_updated, datetime | date):
+            updated_at = raw_updated.isoformat()
+        else:
+            updated_at = str(raw_updated or "").strip()
+        return {
+            "ai_status": raw_status,
+            "ai_analysis": analysis,
+            "ai_updated_at": updated_at,
+            "ai_error": str(meta.get("ai_error") or "").strip(),
+            "ai_path": f".ai/{normalized}",
+        }
+
+    def set_ai_status(self, rel_path: str, status: str, *, error: str = "") -> None:
+        """更新 AI 分析状态（保留已有分析正文）。"""
+        if status not in _VALID_AI_STATUSES:
+            raise ValueError(f"非法的 AI 分析状态: {status}")
+        normalized = _normalize_note_path(rel_path)
+        _sidecar, meta, body = self._read_sidecar(normalized)
+        previous_updated = meta.get("ai_updated_at")
+        if isinstance(previous_updated, datetime | date):
+            updated_at = previous_updated.isoformat()
+        else:
+            updated_at = str(previous_updated or "").strip()
+        if status in {"pending", "running"} and not updated_at:
+            updated_at = _now_iso()
+        self._write_sidecar(
+            normalized,
+            status=status,
+            analysis=body,
+            updated_at=updated_at,
+            error=error,
+        )
+
+    def save_ai_analysis(
+        self,
+        rel_path: str,
+        analysis_md: str,
+        *,
+        status: str = "ready",
+        error: str = "",
+    ) -> KnowledgeNote:
+        """写入/更新笔记的 AI 分析 sidecar 并返回最新笔记。"""
+        normalized = _normalize_note_path(rel_path)
+        target = self._resolve_fs(normalized)
+        if not target.is_file():
+            raise FileNotFoundError(f"笔记不存在: {normalized}")
+        self._write_sidecar(
+            normalized,
+            status=status,
+            analysis=(analysis_md or "").strip(),
+            updated_at=_now_iso(),
+            error=error,
+        )
+        return self.get_note(normalized)
+
+    def _move_sidecar(self, old_rel: str, new_rel: str) -> None:
+        old_ai = self._sidecar_path(old_rel)
+        new_ai = self._sidecar_path(new_rel)
+        if old_ai == new_ai or not old_ai.exists():
+            return
+        new_ai.parent.mkdir(parents=True, exist_ok=True)
+        if new_ai.is_dir():
+            shutil.rmtree(new_ai)
+        elif new_ai.exists():
+            new_ai.unlink()
+        old_ai.replace(new_ai)
+        if new_ai.is_file():
+            self._rewrite_sidecar_source(new_ai)
+        elif new_ai.is_dir():
+            self._sync_sidecar_sources(new_rel)
+
+    def _rewrite_sidecar_source(self, sidecar: Path) -> None:
+        try:
+            rel = sidecar.relative_to(self.root_dir / ".ai").as_posix()
+        except ValueError:
+            return
+        try:
+            raw = sidecar.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        meta, body = split_frontmatter(raw)
+        meta["source_note"] = rel
+        _atomic_write(sidecar, render_frontmatter(meta, body))
+
+    def _sync_sidecar_sources(self, ai_rel_dir: str) -> None:
+        ai_root = self._resolve_fs(f".ai/{ai_rel_dir}")
+        if not ai_root.exists():
+            return
+        if ai_root.is_file():
+            self._rewrite_sidecar_source(ai_root)
+            return
+        for sidecar in ai_root.rglob("*.md"):
+            if sidecar.is_file():
+                self._rewrite_sidecar_source(sidecar)
+
+    def _delete_sidecar(self, rel_path: str) -> None:
+        sidecar = self._sidecar_path(_normalize_note_path(rel_path))
+        with suppress(FileNotFoundError, OSError):
+            if sidecar.is_file():
+                sidecar.unlink()
+        self._prune_ai_dirs(sidecar.parent)
+
+    def _delete_sidecar_tree(self, rel_path: str) -> None:
+        normalized = _normalize_rel_path(rel_path)
+        sidecar_dir = self._sidecar_path(normalized)
+        if sidecar_dir.is_dir():
+            shutil.rmtree(sidecar_dir, ignore_errors=True)
+        elif sidecar_dir.is_file():
+            with suppress(OSError):
+                sidecar_dir.unlink()
+        self._prune_ai_dirs(sidecar_dir.parent)
+
+    def _prune_ai_dirs(self, directory: Path) -> None:
+        ai_root = self.root_dir / ".ai"
+        current = directory
+        while current != ai_root and ai_root in current.parents:
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            current = current.parent
 
     # --- notes ---
 
@@ -271,6 +465,7 @@ class KnowledgeStore:
         content = path.read_text(encoding="utf-8", errors="replace")
         meta, body = split_frontmatter(content)
         normalized = normalize_metadata(meta, fallback_title=path.stem)
+        ai = self.get_ai_analysis(rel)
         try:
             size_bytes = path.stat().st_size
         except OSError:
@@ -290,6 +485,11 @@ class KnowledgeStore:
             body=body,
             updated_at=normalized["updated_at"] or _mtime_iso(path),
             size_bytes=size_bytes,
+            ai_status=ai["ai_status"],
+            ai_analysis=ai["ai_analysis"],
+            ai_updated_at=ai["ai_updated_at"],
+            ai_error=ai["ai_error"],
+            ai_path=ai["ai_path"],
         )
 
     def get_note(self, rel_path: str) -> KnowledgeNote:
@@ -322,6 +522,7 @@ class KnowledgeStore:
                 if target.exists():
                     target.replace(new_target)
                 _atomic_write(new_target, content)
+                self._move_sidecar(normalized, new_rel)
                 return self._build_note(new_target, new_rel)
 
         _atomic_write(target, content)
@@ -335,6 +536,45 @@ class KnowledgeStore:
         if target.is_dir():
             raise ValueError(f"路径是文件夹而非笔记: {normalized}")
         target.unlink()
+        self._delete_sidecar(normalized)
+
+    def move_note(
+        self,
+        old_path: str,
+        target_folder: str = "",
+        new_name: str = "",
+    ) -> KnowledgeNote:
+        """移动/重命名笔记，并同步移动其关联的 `.ai/<path>` 分析 sidecar。"""
+        old_rel = _normalize_note_path(old_path)
+        old_target = self._resolve_fs(old_rel)
+        if not old_target.exists():
+            raise FileNotFoundError(f"笔记不存在: {old_rel}")
+        if old_target.is_dir():
+            raise ValueError(f"路径是文件夹而非笔记: {old_rel}")
+
+        folder = _normalize_rel_path(target_folder) if (target_folder or "").strip() else ""
+        raw_name = (new_name or "").strip()
+        if raw_name:
+            if "/" in raw_name or "\\" in raw_name or raw_name in {".", ".."}:
+                raise ValueError("新文件名不能包含路径分隔符")
+            name = raw_name if raw_name.lower().endswith(".md") else f"{raw_name}.md"
+            if name.startswith("."):
+                raise ValueError("文件名不能以 . 开头")
+        else:
+            name = old_target.name
+        new_rel = _normalize_note_path(f"{folder}/{name}" if folder else name)
+        if new_rel == old_rel:
+            return self.get_note(old_rel)
+
+        new_target = self._resolve_fs(new_rel)
+        if new_target.exists():
+            if new_target.is_dir():
+                raise ValueError(f"目标路径是文件夹: {new_rel}")
+            raise FileExistsError(f"目标路径已存在: {new_rel}")
+        new_target.parent.mkdir(parents=True, exist_ok=True)
+        old_target.rename(new_target)
+        self._move_sidecar(old_rel, new_rel)
+        return self.get_note(new_rel)
 
     # --- mounts ---
 
@@ -403,7 +643,18 @@ class KnowledgeStore:
                 note = self.get_note(rel)
             except (OSError, ValueError):
                 continue
-            block = f"### [Knowledge: {rel}]\n{note.content.strip()}"
+            if note.ai_analysis.strip():
+                ai_path = note.ai_path or f".ai/{rel}"
+                body_text = note.body.strip() or note.content.strip()
+                block = (
+                    f"### [Knowledge: {rel}]\n"
+                    f"#### AI 提炼要点与分析 (linked: {ai_path})\n"
+                    f"{note.ai_analysis.strip()}\n\n"
+                    f"#### 原文件提取全文\n"
+                    f"{body_text}"
+                )
+            else:
+                block = f"### [Knowledge: {rel}]\n{note.content.strip()}"
             separator = "\n\n" if blocks else ""
             remaining = limit - total_chars - len(separator)
             if remaining <= 0:
