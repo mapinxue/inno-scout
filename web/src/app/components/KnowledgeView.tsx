@@ -605,8 +605,8 @@ function ExtractModal({ folders, initialFolder, onClose, onExtracted }: ExtractM
               </DialogTitle>
               <DialogDescription className="text-[11px] text-slate-500">
                 {isZh
-                  ? "支持 .docx / .pdf / .md / .txt / .yaml / .yml / .json / .csv，AI 会自动整理为结构化笔记。"
-                  : "Supports .docx / .pdf / .md / .txt / .yaml / .yml / .json / .csv. AI structures it into a note."}
+                  ? "支持 .doc / .docx / .pdf / .md / .txt / .yaml / .yml / .json / .csv，AI 会自动整理为结构化笔记。"
+                  : "Supports .doc / .docx / .pdf / .md / .txt / .yaml / .yml / .json / .csv. AI structures it into a note."}
               </DialogDescription>
             </div>
           </div>
@@ -652,7 +652,7 @@ function ExtractModal({ folders, initialFolder, onClose, onExtracted }: ExtractM
               </div>
               <Input
                 type="file"
-                accept=".docx,.pdf,.md,.txt,.yaml,.yml,.json,.csv"
+                accept=".doc,.docx,.pdf,.md,.txt,.yaml,.yml,.json,.csv"
                 onChange={(e) => setFile(e.target.files?.[0] || null)}
                 className="mt-2 h-8 cursor-pointer border-0 bg-transparent p-0 text-[11px] text-slate-500 shadow-none file:mr-2 file:rounded-md file:border-0 file:bg-blue-50 file:px-2.5 file:py-1 file:text-[11px] file:font-medium file:text-blue-700 hover:file:bg-blue-100"
               />

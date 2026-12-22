@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import io
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +51,227 @@ KNOWLEDGE_SYSTEM_PROMPT = """你是一名企业知识库整理专家，负责把
    - ## AI 执行指引（面向 AI Agent 的可操作说明）
 4. 忠实保留原文中的事实、数值、配置项、专有名词与约束条款，不臆造、不遗漏关键信息；
 5. 表格、清单与代码片段用标准 Markdown 表达，便于检索与引用。"""
+
+
+_RTF_SKIP_DESTINATIONS = {
+    "fonttbl",
+    "colortbl",
+    "stylesheet",
+    "info",
+    "pict",
+    "header",
+    "footer",
+    "headerl",
+    "headerr",
+    "headerf",
+    "footerl",
+    "footerr",
+    "footerf",
+    "listtable",
+    "listoverridetable",
+    "rsidtbl",
+    "generator",
+    "xmlnstbl",
+    "themedata",
+    "colorschememapping",
+    "latentstyles",
+    "datastore",
+    "filetbl",
+    "revtbl",
+    "mmathPr",
+    "fldinst",
+    "ftnsep",
+    "ftnsepc",
+    "aftnsep",
+    "aftnsepc",
+}
+
+_RTF_BREAK_WORDS = {"par", "line", "row", "sect", "page"}
+_RTF_READABLE_RE = re.compile(
+    r"(?:[ -~\t]|[\u00a0-\u024f\u2000-\u206f\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]){4,}"
+)
+_HTML_BLOCK_TAGS = {
+    "p",
+    "div",
+    "br",
+    "tr",
+    "li",
+    "table",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+}
+
+
+def _strip_rtf(raw: bytes) -> str:
+    """Best-effort pure-Python RTF to plain text conversion."""
+    text = raw.decode("latin-1", errors="replace")
+    out: list[str] = []
+    stack: list[bool] = []
+    skip = False
+    uc_skip = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            stack.append(skip)
+            i += 1
+            if text.startswith("\\*", i):
+                skip = True
+                i += 2
+            continue
+        if ch == "}":
+            skip = stack.pop() if stack else False
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                break
+            nxt = text[i + 1]
+            if nxt in "\\{}":
+                if not skip:
+                    if uc_skip:
+                        uc_skip -= 1
+                    else:
+                        out.append(nxt)
+                i += 2
+                continue
+            if nxt == "'":
+                hex_part = text[i + 2 : i + 4]
+                try:
+                    byte_val = int(hex_part, 16)
+                except ValueError:
+                    i += 2
+                    continue
+                if not skip:
+                    if uc_skip:
+                        uc_skip -= 1
+                    else:
+                        out.append(bytes([byte_val]).decode("cp1252", errors="replace"))
+                i += 4
+                continue
+            if nxt == "*":
+                skip = True
+                i += 2
+                continue
+            j = i + 2
+            while j < n and text[j].isalpha():
+                j += 1
+            word = text[i + 1 : j]
+            k = j
+            if k < n and (text[k] in "-0123456789"):
+                if text[k] == "-":
+                    k += 1
+                while k < n and text[k].isdigit():
+                    k += 1
+            param_str = text[j:k]
+            param: int | None = None
+            if param_str not in ("", "-"):
+                try:
+                    param = int(param_str)
+                except ValueError:
+                    param = None
+            if k < n and text[k] == " ":
+                k += 1
+            i = k
+            if word in _RTF_SKIP_DESTINATIONS:
+                skip = True
+                continue
+            if skip:
+                continue
+            if word in _RTF_BREAK_WORDS:
+                out.append("\n")
+            elif word == "tab":
+                out.append("\t")
+            elif word == "u" and param is not None:
+                code = param if param >= 0 else param + 65536
+                out.append(chr(code))
+                uc_skip = 1
+            continue
+        if not skip:
+            if ch in "\r\n":
+                pass
+            elif uc_skip:
+                uc_skip -= 1
+            else:
+                out.append(ch)
+        i += 1
+    result = "".join(out).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in result.split("\n")]
+    return "\n".join(line for line in lines if line).strip()
+
+
+class _HTMLTextCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in {"script", "style"}:
+            self._skip_depth += 1
+        elif tag in _HTML_BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in {"script", "style"}:
+            if self._skip_depth:
+                self._skip_depth -= 1
+        elif tag in _HTML_BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_depth:
+            self.parts.append(data)
+
+
+def _strip_word_html(raw: bytes) -> str:
+    """Best-effort text extraction from HTML/XML Word documents."""
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        decoded = raw.decode("cp1252", errors="replace")
+    collector = _HTMLTextCollector()
+    try:
+        collector.feed(decoded)
+        collector.close()
+    except Exception:  # noqa: BLE001 - 容错：残缺 HTML 仍尽量返回已收集文本
+        pass
+    result = "".join(collector.parts)
+    lines = [re.sub(r"[ \t\u00a0]+", " ", line).strip() for line in result.splitlines()]
+    cleaned = "\n".join(line for line in lines if line)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _extract_readable_runs(raw: bytes) -> str:
+    """从 OLE2 二进制流中抢救可读文本（UTF-16LE 与 8-bit 编码）。"""
+    runs: list[str] = []
+    seen: set[str] = set()
+
+    def _collect(candidate: str) -> None:
+        for match in _RTF_READABLE_RE.finditer(candidate):
+            run = re.sub(r"[ \t]+", " ", match.group(0)).strip()
+            if len(run) < 4 or run in seen:
+                continue
+            letters = sum(1 for ch in run if ch.isalpha() or "\u4e00" <= ch <= "\u9fff")
+            if letters < 2:
+                continue
+            seen.add(run)
+            runs.append(run)
+
+    _collect(raw.decode("latin-1", errors="replace"))
+    for offset in (0, 1):
+        chunk = raw[offset:]
+        if len(chunk) % 2:
+            chunk = chunk[:-1]
+        _collect(chunk.decode("utf-16-le", errors="ignore"))
+    return "\n".join(runs).strip()
 
 
 def _now_iso() -> str:
@@ -214,13 +440,15 @@ class KnowledgeExtractor:
             raise ValueError("raw_bytes 与 raw_text 不能同时为空")
         suffix = Path(filename or "").suffix.lower()
         if suffix == ".docx":
-            return self._extract_docx(raw_bytes)
+            return self._extract_docx_bytes(raw_bytes)
+        if suffix == ".doc":
+            return self._extract_doc_bytes(raw_bytes)
         if suffix == ".pdf":
             return self._extract_pdf(raw_bytes)
         return raw_bytes.decode("utf-8", errors="replace")
 
     @staticmethod
-    def _extract_docx(raw_bytes: bytes) -> str:
+    def _extract_docx_bytes(raw_bytes: bytes) -> str:
         from docx import Document
         from docx.table import Table
         from docx.text.paragraph import Paragraph
@@ -240,6 +468,98 @@ class KnowledgeExtractor:
                     if any(cells):
                         parts.append("| " + " | ".join(cells) + " |")
         return "\n\n".join(parts)
+
+    @staticmethod
+    def _run_doc_tool(
+        cmd: list[str],
+        *,
+        timeout: float = 30.0,
+        env: dict[str, str] | None = None,
+    ) -> str:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=timeout,
+                env=env,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout.decode("utf-8", errors="replace").strip()
+
+    @classmethod
+    def _extract_doc_bytes(cls, raw_bytes: bytes) -> str:
+        stripped = raw_bytes.lstrip(b"\xef\xbb\xbf \t\r\n")
+        if stripped.startswith(b"PK\x03\x04"):
+            return cls._extract_docx_bytes(raw_bytes)
+        if stripped.startswith(b"{\\rtf"):
+            text = _strip_rtf(raw_bytes)
+            if text:
+                return text
+        head = stripped[:2048].lower()
+        if head.startswith((b"<html", b"<?xml")) or b"<html" in head:
+            text = _strip_word_html(raw_bytes)
+            if text:
+                return text
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            doc_path = tmp_path / "input.doc"
+            doc_path.write_bytes(raw_bytes)
+
+            if shutil.which("antiword"):
+                text = cls._run_doc_tool(["antiword", "-m", "UTF-8.txt", str(doc_path)])
+                if not text:
+                    text = cls._run_doc_tool(["antiword", str(doc_path)])
+                if text:
+                    return text
+
+            if shutil.which("textutil"):
+                text = cls._run_doc_tool(["textutil", "-convert", "txt", "-stdout", str(doc_path)])
+                if text:
+                    return text
+
+            soffice = shutil.which("soffice") or shutil.which("libreoffice")
+            if soffice:
+                out_dir = tmp_path / "out"
+                out_dir.mkdir(exist_ok=True)
+                env = dict(os.environ)
+                env.setdefault("HOME", tmp_dir)
+                try:
+                    subprocess.run(
+                        [
+                            soffice,
+                            "--headless",
+                            "--norestore",
+                            "--convert-to",
+                            "txt",
+                            "--outdir",
+                            str(out_dir),
+                            str(doc_path),
+                        ],
+                        capture_output=True,
+                        timeout=60,
+                        env=env,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                out_file = out_dir / "input.txt"
+                if out_file.is_file():
+                    text = out_file.read_bytes().decode("utf-8", errors="replace").strip()
+                    if text:
+                        return text
+
+        text = _extract_readable_runs(raw_bytes)
+        if text:
+            return text
+        raise ValueError(
+            "无法从 .doc 文件中提取文本：文件可能已损坏或不是有效的 Word 97-2003 文档"
+            "（可安装 antiword / textutil / libreoffice 以提升兼容性）"
+        )
 
     @staticmethod
     def _extract_pdf(raw_bytes: bytes) -> str:

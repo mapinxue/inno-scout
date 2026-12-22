@@ -32,6 +32,23 @@ def make_docx_bytes() -> bytes:
     return buf.getvalue()
 
 
+def make_rtf_doc_bytes() -> bytes:
+    rtf = (
+        "{\\rtf1\\ansi\\deff0 {\\fonttbl{\\f0 Arial;}}\n"
+        "\\pard\\fs24 Restart order-api on 10.0.0.8\\par\n"
+        "\\pard Backup config to /srv/backup\\par\n"
+        "\\pard \\u20320?\\u22909?\\par\n"
+        "}"
+    )
+    return rtf.encode("ascii")
+
+
+def make_ole2_doc_bytes() -> bytes:
+    header = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 504
+    text = "Legacy Word 97 document text for 10.0.0.8"
+    return header + b"\xff\xfe" + b"\x00" * 16 + text.encode("utf-16-le") + b"\x00" * 16
+
+
 # ---------------------------------------------------------------------------
 # KnowledgeStore: folders & traversal guard
 # ---------------------------------------------------------------------------
@@ -220,6 +237,56 @@ async def test_extractor_plain_text_md_and_docx(tmp_path: Path) -> None:
     # 空内容报错
     with pytest.raises(ValueError):
         await extractor.extract_to_markdown("empty.txt", raw_text="   ")
+
+
+async def test_extractor_doc_rtf_content() -> None:
+    extractor = KnowledgeExtractor(AppSettings(mock_ai=True), mock_ai=True)
+
+    slug, markdown = await extractor.extract_to_markdown(
+        "旧版运维手册.doc", raw_bytes=make_rtf_doc_bytes(), use_ai=False
+    )
+    assert slug == "旧版运维手册.md"
+    meta, body = split_frontmatter(markdown)
+    assert meta["source_filename"] == "旧版运维手册.doc"
+    assert "Restart order-api on 10.0.0.8" in body
+    assert "Backup config to /srv/backup" in body
+    assert "你好" in body
+    # 字体表等 RTF 控制组不应泄漏到正文
+    assert "fonttbl" not in body
+    assert "Arial" not in body
+
+
+async def test_extractor_doc_misnamed_docx_bytes() -> None:
+    extractor = KnowledgeExtractor(AppSettings(mock_ai=True), mock_ai=True)
+
+    slug, markdown = await extractor.extract_to_markdown(
+        "伪装成doc的docx.doc", raw_bytes=make_docx_bytes(), use_ai=False
+    )
+    assert slug == "伪装成doc的docx.md"
+    _, body = split_frontmatter(markdown)
+    assert "10.0.0.8" in body
+    assert "order-api" in body
+    assert "sre-team" in body
+
+
+async def test_extractor_doc_ole2_pure_python_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    from inno_scout.knowledge import extractor as extractor_module
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    extractor = KnowledgeExtractor(AppSettings(mock_ai=True), mock_ai=True)
+
+    slug, markdown = await extractor.extract_to_markdown(
+        "历史合同.doc", raw_bytes=make_ole2_doc_bytes(), use_ai=False
+    )
+    assert slug == "历史合同.md"
+    _, body = split_frontmatter(markdown)
+    assert "Legacy Word 97 document text for 10.0.0.8" in body
+
+    # 完全不可读的字节应抛出清晰的 ValueError
+    with pytest.raises(ValueError):
+        extractor_module.KnowledgeExtractor._extract_doc_bytes(b"\xd0\xcf\x11\xe0" + b"\x00" * 128)
 
 
 class _FakeAgent:
@@ -585,6 +652,37 @@ def test_knowledge_api_endpoints(tmp_path: Path) -> None:
             == 200
         )
         assert client.get("/api/knowledge/tree", headers=headers).json()["total_folders"] == 0
+
+
+def test_knowledge_api_extract_doc(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _login(client)
+        resp = client.post(
+            "/api/knowledge/extract",
+            json={
+                "filename": "旧版手册.doc",
+                "content_base64": base64.b64encode(make_rtf_doc_bytes()).decode("ascii"),
+                "folder": "ops/docs",
+                "hint": "运维",
+                "use_ai": False,
+                "target_name": "legacy-manual",
+            },
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        note = resp.json()["note"]
+        assert note["path"] == "ops/docs/legacy-manual.md"
+        assert note["source_filename"] == "旧版手册.doc"
+        assert note["ai_extracted"] is False
+        assert "Restart order-api on 10.0.0.8" in note["body"]
+        assert "Backup config to /srv/backup" in note["body"]
+
+        fetched = client.get("/api/knowledge/notes", params={"path": "ops/docs/legacy-manual.md"}, headers=headers)
+        assert fetched.status_code == 200
+        assert fetched.json()["note"]["source_filename"] == "旧版手册.doc"
 
 
 def test_project_api_with_knowledge_mounts(tmp_path: Path) -> None:

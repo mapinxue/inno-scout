@@ -65,7 +65,11 @@ RUN ln -sf /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin
     && chmod +x /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
 
 # 创建非 root 运行用户与持久化目录
-RUN groupadd --system scout && \
+# antiword：原生解析旧版 Word 97-2003 (.doc) 文档
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends antiword && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --system scout && \
     useradd --system --gid scout --home /app scout && \
     mkdir -p /app/config /app/data && \
     chown -R scout:scout /app
