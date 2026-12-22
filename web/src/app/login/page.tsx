@@ -10,6 +10,9 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { LanguageSwitcher } from "../components/LanguageSwitcher";
 
 export default function LoginPage() {
@@ -127,11 +130,12 @@ export default function LoginPage() {
 
           {step === "password" ? (
             <form onSubmit={handlePasswordSubmit} className="space-y-4">
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-[#334155]">
+              <div className="space-y-1.5">
+                <Label htmlFor="login-username" className="text-xs font-medium text-slate-700">
                   {t("login.username")}
-                </label>
-                <input
+                </Label>
+                <Input
+                  id="login-username"
                   type="text"
                   required
                   autoFocus
@@ -139,28 +143,31 @@ export default function LoginPage() {
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="admin"
-                  className="h-11 w-full rounded-lg border border-[#e2e8f0] bg-white px-3.5 text-sm text-[#0f172a] placeholder-[#94a3b8] outline-none transition focus:border-[#2563eb] focus:ring-3 focus:ring-blue-500/10"
+                  className="h-11 px-3.5 placeholder:text-slate-400"
                 />
               </div>
 
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-[#334155]">
+              <div className="space-y-1.5">
+                <Label htmlFor="login-password" className="text-xs font-medium text-slate-700">
                   {t("login.password")}
-                </label>
+                </Label>
                 <div className="relative">
-                  <input
+                  <Input
+                    id="login-password"
                     type={showPassword ? "text" : "password"}
                     required
                     autoComplete="current-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder={t("login.passwordPlaceholder")}
-                    className="h-11 w-full rounded-lg border border-[#e2e8f0] bg-white pl-3.5 pr-10 text-sm text-[#0f172a] placeholder-[#94a3b8] outline-none transition focus:border-[#2563eb] focus:ring-3 focus:ring-blue-500/10"
+                    className="h-11 pl-3.5 pr-10 placeholder:text-slate-400"
                   />
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="icon"
                     onClick={() => setShowPassword((v) => !v)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#94a3b8] transition hover:text-[#475569]"
+                    className="absolute right-1 top-1/2 h-8 w-8 -translate-y-1/2 text-slate-400 hover:bg-transparent hover:text-slate-600"
                     aria-label={showPassword ? "Hide password" : "Show password"}
                   >
                     {showPassword ? (
@@ -168,32 +175,33 @@ export default function LoginPage() {
                     ) : (
                       <Eye className="h-4 w-4" />
                     )}
-                  </button>
+                  </Button>
                 </div>
               </div>
 
               <div className="flex items-center justify-end pt-0.5 text-xs">
-                <span className="inline-flex items-center gap-1 font-medium text-[#2563eb]">
+                <span className="inline-flex items-center gap-1 font-medium text-primary">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   {isZh ? "支持 TOTP 2FA" : "TOTP 2FA Ready"}
                 </span>
               </div>
 
-              <button
+              <Button
                 type="submit"
                 disabled={loading}
-                className="mt-2 flex h-11 w-full items-center justify-center rounded-lg bg-[#2563eb] text-sm font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-[#1d4ed8] disabled:cursor-not-allowed disabled:opacity-60"
+                className="mt-2 h-11 w-full text-sm font-semibold shadow-sm shadow-blue-600/25"
               >
                 {loading ? t("login.submitting") : t("login.submit")}
-              </button>
+              </Button>
             </form>
           ) : (
             <form onSubmit={handleTotpSubmit} className="space-y-4">
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-[#334155]">
+              <div className="space-y-1.5">
+                <Label htmlFor="login-totp-code" className="text-xs font-medium text-slate-700">
                   {t("login.codeLabel")}
-                </label>
-                <input
+                </Label>
+                <Input
+                  id="login-totp-code"
                   type="text"
                   required
                   autoFocus
@@ -201,30 +209,31 @@ export default function LoginPage() {
                   value={code}
                   onChange={(e) => setCode(e.target.value)}
                   placeholder={t("login.codePlaceholder")}
-                  className="h-11 w-full rounded-lg border border-[#e2e8f0] bg-white px-3.5 text-center font-mono text-base tracking-[0.22em] text-[#0f172a] outline-none transition focus:border-[#2563eb] focus:ring-3 focus:ring-blue-500/10"
+                  className="h-11 px-3.5 text-center font-mono text-base tracking-[0.22em]"
                 />
               </div>
 
               <div className="flex gap-2.5 pt-1">
-                <button
+                <Button
                   type="button"
+                  variant="outline"
                   onClick={() => {
                     setStep("password");
                     setChallengeToken("");
                     setErrorMsg(null);
                   }}
-                  className="h-11 rounded-lg border border-[#e2e8f0] bg-white px-4 text-xs font-medium text-[#475569] transition hover:bg-[#f8fafc]"
+                  className="h-11 px-4 text-xs font-medium"
                 >
                   {t("common.back")}
-                </button>
-                <button
+                </Button>
+                <Button
                   type="submit"
                   disabled={loading}
-                  className="flex h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-[#2563eb] text-sm font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-[#1d4ed8] disabled:opacity-60"
+                  className="h-11 flex-1 text-sm font-semibold shadow-sm shadow-blue-600/25"
                 >
                   <KeyRound className="h-4 w-4" />
                   {loading ? t("login.verifying") : t("login.verify")}
-                </button>
+                </Button>
               </div>
             </form>
           )}

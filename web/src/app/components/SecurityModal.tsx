@@ -1,8 +1,19 @@
 "use client";
 
 import { FormEvent, useState } from "react";
-import { AlertTriangle, CheckCircle2, Copy, ShieldCheck, ShieldOff, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Copy, ShieldCheck, ShieldOff } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 
 interface SecurityModalProps {
   username: string;
@@ -95,24 +106,22 @@ export function SecurityModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1d1729]/30 p-4">
-      <div className="w-full max-w-md rounded-xl border border-[#e2dfec] bg-white p-6 shadow-xl">
-        <div className="mb-4 flex items-center justify-between">
-          <div>
-            <h2 className="text-base font-bold text-[#1d1729]">{t("sec.title")}</h2>
-            <p className="text-xs text-[#6e6580]">{t("sec.currentAdmin", { username })}</p>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="max-w-md p-6">
+        <DialogHeader>
+          <div className="flex items-center gap-2">
+            <DialogTitle className="text-base font-bold">{t("sec.title")}</DialogTitle>
+            <Badge variant={totpEnabled ? "success" : "warning"}>
+              {totpEnabled ? "2FA ON" : "2FA OFF"}
+            </Badge>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-[#6e6580] hover:bg-[#f4f2f8] hover:text-[#1d1729]"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+          <DialogDescription className="text-xs">
+            {t("sec.currentAdmin", { username })}
+          </DialogDescription>
+        </DialogHeader>
 
         {errorMsg && (
-          <div className="mb-4 flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>{errorMsg}</span>
           </div>
@@ -128,33 +137,34 @@ export function SecurityModal({
               {t("sec.enabledHint")}
             </div>
 
-            <div className="grid grid-cols-2 gap-2 rounded-lg border border-[#e2dfec] bg-[#faf9fc] p-3 font-mono text-xs text-[#1d1729]">
+            <div className="grid grid-cols-2 gap-2 rounded-lg border border-border bg-muted/40 p-3 font-mono text-xs text-foreground">
               {recoveryCodes.map((c) => (
-                <div key={c} className="rounded border border-[#e2dfec] bg-white px-2.5 py-1.5 text-center">
+                <div key={c} className="rounded border border-border bg-white px-2.5 py-1.5 text-center">
                   {c}
                 </div>
               ))}
             </div>
 
             <div className="flex gap-2">
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                className="h-9 flex-1 text-xs"
                 onClick={() => void handleCopyCodes()}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs font-medium text-[#3e3446] hover:bg-[#faf9fc]"
               >
                 <Copy className="h-3.5 w-3.5" />
                 {copied ? t("sec.copied") : t("sec.copyAll")}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
+                className="h-9 px-4 text-xs"
                 onClick={() => {
                   setRecoveryCodes(null);
                   onClose();
                 }}
-                className="rounded-md bg-[#2563eb] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8]"
               >
                 {t("sec.saved")}
-              </button>
+              </Button>
             </div>
           </div>
         ) : !totpEnabled ? (
@@ -164,60 +174,62 @@ export function SecurityModal({
                 <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
                   {t("sec.notEnabledHint")}
                 </div>
-                <button
+                <Button
                   type="button"
                   disabled={loading}
                   onClick={() => void handleStartSetup()}
-                  className="flex w-full items-center justify-center gap-2 rounded-md bg-[#2563eb] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
+                  className="h-9 w-full text-xs font-semibold"
                 >
                   <ShieldCheck className="h-4 w-4" />
                   {loading ? t("sec.generating") : t("sec.startBind")}
-                </button>
+                </Button>
               </>
             ) : (
               <form onSubmit={handleEnable} className="space-y-4">
-                <div className="flex flex-col items-center rounded-lg border border-[#e2dfec] bg-white p-4">
+                <div className="flex flex-col items-center rounded-lg border border-border bg-white p-4">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={setupData.qr_data_uri}
                     alt="2FA TOTP QR Code"
-                    className="h-44 w-44 rounded-lg border border-[#efedf5]"
+                    className="h-44 w-44 rounded-lg border border-border"
                   />
-                  <p className="mt-2 text-xs text-[#6e6580]">{t("sec.scanHint")}</p>
-                  <code className="mt-1 select-all rounded bg-[#f4f2f8] px-2.5 py-1 font-mono text-xs text-[#1d1729]">
+                  <p className="mt-2 text-xs text-muted-foreground">{t("sec.scanHint")}</p>
+                  <code className="mt-1 select-all rounded bg-muted px-2.5 py-1 font-mono text-xs text-foreground">
                     {setupData.secret}
                   </code>
                 </div>
 
-                <div>
-                  <label className="mb-1.5 block text-xs font-medium text-[#3e3446]">
+                <div className="space-y-1.5">
+                  <Label htmlFor="security-verify-code" className="text-xs font-medium">
                     {t("sec.enterCodeLabel")}
-                  </label>
-                  <input
+                  </Label>
+                  <Input
+                    id="security-verify-code"
                     type="text"
                     required
                     value={verifyCode}
                     onChange={(e) => setVerifyCode(e.target.value)}
                     placeholder={t("sec.enterCodePlaceholder")}
-                    className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-sm tracking-widest text-[#1d1729] outline-none focus:border-[#2563eb]"
+                    className="h-9 font-mono tracking-widest"
                   />
                 </div>
 
                 <div className="flex gap-2">
-                  <button
+                  <Button
                     type="button"
+                    variant="outline"
+                    className="h-9 text-xs"
                     onClick={() => setSetupData(null)}
-                    className="rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs font-medium text-[#3e3446] hover:bg-[#faf9fc]"
                   >
                     {t("common.cancel")}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="submit"
                     disabled={loading}
-                    className="flex-1 rounded-md bg-[#2563eb] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
+                    className="h-9 flex-1 text-xs font-semibold"
                   >
                     {loading ? t("sec.verifying") : t("sec.confirmEnable")}
-                  </button>
+                  </Button>
                 </div>
               </form>
             )}
@@ -231,36 +243,37 @@ export function SecurityModal({
               </div>
             </div>
 
-            <div className="space-y-3 border-t border-[#efedf5] pt-3">
-              <p className="text-xs font-medium text-[#3e3446]">{t("sec.disablePrompt")}</p>
-              <input
+            <div className="space-y-3 border-t border-border pt-3">
+              <p className="text-xs font-medium">{t("sec.disablePrompt")}</p>
+              <Input
                 type="password"
                 required
                 value={disablePassword}
                 onChange={(e) => setDisablePassword(e.target.value)}
                 placeholder={t("sec.currentPassword")}
-                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
+                className="h-9 text-xs"
               />
-              <input
+              <Input
                 type="text"
                 required
                 value={disableCode}
                 onChange={(e) => setDisableCode(e.target.value)}
                 placeholder={t("sec.codeOrRecovery")}
-                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 font-mono text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
+                className="h-9 font-mono text-xs"
               />
-              <button
+              <Button
                 type="submit"
                 disabled={loading}
-                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-60"
+                variant="outline"
+                className="h-9 w-full border-rose-200 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100 hover:text-rose-700"
               >
                 <ShieldOff className="h-3.5 w-3.5" />
                 {loading ? t("sec.processing") : t("sec.disableBtn")}
-              </button>
+              </Button>
             </div>
           </form>
         )}
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

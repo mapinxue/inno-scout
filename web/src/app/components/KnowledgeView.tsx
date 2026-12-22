@@ -31,6 +31,30 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
+import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import type {
   KnowledgeNode,
   KnowledgeNote,
@@ -163,7 +187,7 @@ function MarkdownPreview({ content }: { content: string }) {
 
     // horizontal rule
     if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) {
-      blocks.push(<hr key={key++} className="my-4 border-slate-200" />);
+      blocks.push(<Separator key={key++} className="my-4" />);
       i += 1;
       continue;
     }
@@ -348,6 +372,14 @@ function collectFolderPaths(nodes: KnowledgeNode[], acc: string[] = []): string[
   return acc;
 }
 
+function defaultExpandedPaths(data: KnowledgeTreeResponse | null | undefined): Set<string> {
+  return new Set(
+    (data?.tree || [])
+      .filter((node) => node.kind === "folder")
+      .map((node) => node.path),
+  );
+}
+
 function filterTree(nodes: KnowledgeNode[], query: string): KnowledgeNode[] {
   if (!query.trim()) return nodes;
   const q = query.trim().toLowerCase();
@@ -402,70 +434,71 @@ function PromptDialog({
   const disabled = busy || (!allowEmpty && !value.trim());
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 p-4"
-      onClick={onCancel}
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onCancel();
+      }}
     >
-      <form
-        onClick={(e) => e.stopPropagation()}
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!disabled) onConfirm(value);
-        }}
-        className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl"
-      >
-        <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-sm font-bold text-slate-900">{title}</h3>
-          <button
-            type="button"
-            onClick={onCancel}
-            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-        {label && (
-          <label className="mb-1 block text-[11.5px] font-medium text-slate-600">
-            {label}
-          </label>
-        )}
-        {multiline ? (
-          <textarea
-            autoFocus
-            rows={3}
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            placeholder={placeholder}
-            className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 outline-none focus:border-blue-600"
-          />
-        ) : (
-          <input
-            autoFocus
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            placeholder={placeholder}
-            className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-800 outline-none focus:border-blue-600"
-          />
-        )}
-        <div className="mt-4 flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
-          >
-            {cancelLabel}
-          </button>
-          <button
-            type="submit"
-            disabled={disabled}
-            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            {confirmLabel}
-          </button>
-        </div>
-      </form>
-    </div>
+      <DialogContent className="max-w-md gap-3 p-5" aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle className="text-sm font-bold text-slate-900">{title}</DialogTitle>
+          <DialogDescription className="sr-only">{title}</DialogDescription>
+        </DialogHeader>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!disabled) onConfirm(value);
+          }}
+          className="space-y-3"
+        >
+          {label && (
+            <Label
+              htmlFor="knowledge-prompt-input"
+              className="block text-[11.5px] font-medium text-slate-600"
+            >
+              {label}
+            </Label>
+          )}
+          {multiline ? (
+            <Textarea
+              id="knowledge-prompt-input"
+              autoFocus
+              rows={3}
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              placeholder={placeholder}
+              className="min-h-[72px] text-xs text-slate-800"
+            />
+          ) : (
+            <Input
+              id="knowledge-prompt-input"
+              autoFocus
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              placeholder={placeholder}
+              className="h-8 font-mono text-xs text-slate-800"
+            />
+          )}
+          <DialogFooter className="mt-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onCancel}
+              disabled={busy}
+              className="h-8 text-xs"
+            >
+              {cancelLabel}
+            </Button>
+            <Button type="submit" size="sm" disabled={disabled} className="h-8 text-xs font-semibold">
+              {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {confirmLabel}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -554,174 +587,187 @@ function ExtractModal({ folders, initialFolder, onClose, onExtracted }: ExtractM
   }
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 p-4"
-      onClick={onClose}
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-xl"
-      >
-        <div className="mb-4 flex items-center justify-between">
+      <DialogContent className="max-h-[90vh] max-w-xl gap-3 overflow-y-auto p-5">
+        <DialogHeader>
           <div className="flex items-center gap-2">
             <div className="grid h-7 w-7 place-items-center rounded-lg bg-blue-50 text-blue-600">
               <Upload className="h-4 w-4" />
             </div>
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">
+            <div className="min-w-0">
+              <DialogTitle className="text-sm font-bold text-slate-900">
                 {isZh ? "上传提取为 Markdown 笔记" : "Upload & Extract to Markdown Note"}
-              </h3>
-              <p className="text-[11px] text-slate-500">
+              </DialogTitle>
+              <DialogDescription className="text-[11px] text-slate-500">
                 {isZh
                   ? "支持 .docx / .pdf / .md / .txt / .yaml / .yml / .json / .csv，AI 会自动整理为结构化笔记。"
                   : "Supports .docx / .pdf / .md / .txt / .yaml / .yml / .json / .csv. AI structures it into a note."}
-              </p>
+              </DialogDescription>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+        </DialogHeader>
 
-        {/* Tabs */}
-        <div className="mb-3 inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[12px]">
-          <button
-            type="button"
-            onClick={() => setTab("file")}
-            className={`rounded-md px-3 py-1 font-medium transition ${
-              tab === "file" ? "bg-white text-blue-700 shadow-sm" : "text-slate-500 hover:text-slate-800"
-            }`}
-          >
-            {isZh ? "上传文件" : "Upload file"}
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("text")}
-            className={`rounded-md px-3 py-1 font-medium transition ${
-              tab === "text" ? "bg-white text-blue-700 shadow-sm" : "text-slate-500 hover:text-slate-800"
-            }`}
-          >
-            {isZh ? "粘贴文本" : "Paste text"}
-          </button>
-        </div>
+        <Tabs value={tab} onValueChange={(v) => setTab(v as "file" | "text")}>
+          <TabsList className="mb-3 h-8 p-0.5">
+            <TabsTrigger value="file" className="h-7 px-3 text-xs">
+              {isZh ? "上传文件" : "Upload file"}
+            </TabsTrigger>
+            <TabsTrigger value="text" className="h-7 px-3 text-xs">
+              {isZh ? "粘贴文本" : "Paste text"}
+            </TabsTrigger>
+          </TabsList>
 
-        {tab === "file" ? (
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragOver(true);
-            }}
-            onDragLeave={() => setDragOver(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragOver(false);
-              const dropped = e.dataTransfer.files?.[0];
-              if (dropped) setFile(dropped);
-            }}
-            className={`mb-3 rounded-lg border-2 border-dashed px-4 py-6 text-center transition ${
-              dragOver
-                ? "border-blue-500 bg-blue-50"
-                : "border-slate-200 bg-slate-50/60 hover:border-blue-300"
-            }`}
-          >
-            <Upload className="mx-auto mb-2 h-6 w-6 text-blue-500" />
-            <div className="text-xs font-medium text-slate-700">
-              {file
-                ? file.name
-                : isZh
-                  ? "拖拽文件到此处，或点击下方选择文件"
-                  : "Drop a file here, or choose one below"}
+          <TabsContent value="file" className="mt-0">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                const dropped = e.dataTransfer.files?.[0];
+                if (dropped) setFile(dropped);
+              }}
+              className={cn(
+                "rounded-lg border-2 border-dashed px-4 py-6 text-center transition",
+                dragOver
+                  ? "border-blue-500 bg-blue-50"
+                  : "border-slate-200 bg-slate-50/60 hover:border-blue-300",
+              )}
+            >
+              <Upload className="mx-auto mb-2 h-6 w-6 text-blue-500" />
+              <div className="text-xs font-medium text-slate-700">
+                {file
+                  ? file.name
+                  : isZh
+                    ? "拖拽文件到此处，或点击下方选择文件"
+                    : "Drop a file here, or choose one below"}
+              </div>
+              <Input
+                type="file"
+                accept=".docx,.pdf,.md,.txt,.yaml,.yml,.json,.csv"
+                onChange={(e) => setFile(e.target.files?.[0] || null)}
+                className="mt-2 h-8 cursor-pointer border-0 bg-transparent p-0 text-[11px] text-slate-500 shadow-none file:mr-2 file:rounded-md file:border-0 file:bg-blue-50 file:px-2.5 file:py-1 file:text-[11px] file:font-medium file:text-blue-700 hover:file:bg-blue-100"
+              />
             </div>
-            <input
-              type="file"
-              accept=".docx,.pdf,.md,.txt,.yaml,.yml,.json,.csv"
-              onChange={(e) => setFile(e.target.files?.[0] || null)}
-              className="mt-2 w-full text-[11px] text-slate-500 file:mr-2 file:rounded-md file:border-0 file:bg-blue-50 file:px-2.5 file:py-1 file:text-[11px] file:font-medium file:text-blue-700 hover:file:bg-blue-100"
-            />
-          </div>
-        ) : (
-          <div className="mb-3 space-y-2">
+          </TabsContent>
+
+          <TabsContent value="text" className="mt-0 space-y-2">
             <div>
-              <label className="mb-1 block text-[11.5px] font-medium text-slate-600">
+              <Label
+                htmlFor="extract-source-filename"
+                className="mb-1 block text-[11.5px] font-medium text-slate-600"
+              >
                 {isZh ? "原始文件名（可选，用于记录来源）" : "Source filename (optional)"}
-              </label>
-              <input
+              </Label>
+              <Input
+                id="extract-source-filename"
                 value={textFilename}
                 onChange={(e) => setTextFilename(e.target.value)}
                 placeholder="notes.txt"
-                className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-blue-600"
+                className="h-8 text-xs text-slate-800"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11.5px] font-medium text-slate-600">
+              <Label
+                htmlFor="extract-raw-text"
+                className="mb-1 block text-[11.5px] font-medium text-slate-600"
+              >
                 {isZh ? "粘贴原始文本 / YAML / JSON / Markdown" : "Paste raw text / YAML / JSON / Markdown"}
-              </label>
-              <textarea
+              </Label>
+              <Textarea
+                id="extract-raw-text"
                 rows={6}
                 value={rawText}
                 onChange={(e) => setRawText(e.target.value)}
                 placeholder={isZh ? "在此粘贴服务器清单、合同条款、运维红线等原始内容…" : "Paste server inventory, contract clauses, ops guardrails…"}
-                className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-800 outline-none focus:border-blue-600"
+                className="min-h-[120px] font-mono text-xs text-slate-800"
               />
             </div>
-          </div>
-        )}
+          </TabsContent>
+        </Tabs>
 
-        <div className="mb-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
-            <label className="mb-1 block text-[11.5px] font-medium text-slate-600">
-              {isZh ? "目标文件夹" : "Target folder"}
-            </label>
-            <select
-              value={folderSelect}
-              onChange={(e) => setFolderSelect(e.target.value)}
-              className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-blue-600"
+            <Label
+              htmlFor="extract-target-folder"
+              className="mb-1 block text-[11.5px] font-medium text-slate-600"
             >
-              <option value="">{isZh ? "根目录" : "Root"}</option>
-              {folders.map((folder) => (
-                <option key={folder} value={folder}>
-                  {folder}
-                </option>
-              ))}
-              <option value="__custom__">{isZh ? "自定义路径…" : "Custom path…"}</option>
-            </select>
+              {isZh ? "目标文件夹" : "Target folder"}
+            </Label>
+            <Select
+              value={folderSelect || "__root__"}
+              onValueChange={(v) => setFolderSelect(v === "__root__" ? "" : v)}
+            >
+              <SelectTrigger id="extract-target-folder" className="h-8 text-xs text-slate-800">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__root__" className="text-xs">
+                  {isZh ? "根目录" : "Root"}
+                </SelectItem>
+                {folders.map((folder) => (
+                  <SelectItem key={folder} value={folder} className="text-xs">
+                    {folder}
+                  </SelectItem>
+                ))}
+                <SelectItem value="__custom__" className="text-xs">
+                  {isZh ? "自定义路径…" : "Custom path…"}
+                </SelectItem>
+              </SelectContent>
+            </Select>
           </div>
           <div>
-            <label className="mb-1 block text-[11.5px] font-medium text-slate-600">
+            <Label
+              htmlFor="extract-target-name"
+              className="mb-1 block text-[11.5px] font-medium text-slate-600"
+            >
               {isZh ? "目标文件名（可选，自动加 .md）" : "Target filename (optional)"}
-            </label>
-            <input
+            </Label>
+            <Input
+              id="extract-target-name"
               value={targetName}
               onChange={(e) => setTargetName(e.target.value)}
               placeholder={isZh ? "例如 server-inventory" : "e.g. server-inventory"}
-              className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-blue-600"
+              className="h-8 font-mono text-xs text-slate-800"
             />
           </div>
         </div>
 
         {folderSelect === "__custom__" && (
-          <div className="mb-3">
-            <label className="mb-1 block text-[11.5px] font-medium text-slate-600">
+          <div>
+            <Label
+              htmlFor="extract-custom-folder"
+              className="mb-1 block text-[11.5px] font-medium text-slate-600"
+            >
               {isZh ? "新文件夹路径（不存在会自动创建）" : "New folder path (created automatically)"}
-            </label>
-            <input
+            </Label>
+            <Input
+              id="extract-custom-folder"
               value={customFolder}
               onChange={(e) => setCustomFolder(e.target.value)}
               placeholder={isZh ? "例如 ops/servers 或 contracts/templates" : "e.g. ops/servers or contracts/templates"}
-              className="w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-blue-600"
+              className="h-8 font-mono text-xs text-slate-800"
             />
           </div>
         )}
 
-        <div className="mb-3">
-          <label className="mb-1 block text-[11.5px] font-medium text-slate-600">
+        <div>
+          <Label
+            htmlFor="extract-hint"
+            className="mb-1 block text-[11.5px] font-medium text-slate-600"
+          >
             {isZh ? "提取提示（可选）" : "Extraction hint (optional)"}
-          </label>
-          <textarea
+          </Label>
+          <Textarea
+            id="extract-hint"
             rows={2}
             value={hint}
             onChange={(e) => setHint(e.target.value)}
@@ -730,45 +776,53 @@ function ExtractModal({ folders, initialFolder, onClose, onExtracted }: ExtractM
                 ? "例如：提取服务器 IP、端口与运维红线；或：提取合同模板与违约金条款"
                 : "e.g. Extract server IPs, ports & ops guardrails; or contract templates & penalty clauses"
             }
-            className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 outline-none focus:border-blue-600"
+            className="min-h-[56px] text-xs text-slate-800"
           />
         </div>
 
-        <label className="mb-3 flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-700">
-          <input
-            type="checkbox"
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2">
+          <Label
+            htmlFor="extract-use-ai"
+            className="flex min-w-0 cursor-pointer items-center gap-2 text-xs font-normal text-slate-700"
+          >
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+            <span>
+              {isZh
+                ? "使用 AI 提炼整理（关闭则仅做基础格式转换）"
+                : "Use AI to structure & summarize (off = plain conversion)"}
+            </span>
+          </Label>
+          <Switch
+            id="extract-use-ai"
             checked={useAi}
-            onChange={(e) => setUseAi(e.target.checked)}
-            className="h-3.5 w-3.5 rounded border-slate-300 accent-blue-600"
+            onCheckedChange={setUseAi}
+            className="shrink-0"
           />
-          <Sparkles className="h-3.5 w-3.5 text-blue-600" />
-          <span>
-            {isZh
-              ? "使用 AI 提炼整理（关闭则仅做基础格式转换）"
-              : "Use AI to structure & summarize (off = plain conversion)"}
-          </span>
-        </label>
+        </div>
 
         {error && (
-          <div className="mb-3 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700">
+          <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700">
             {error}
           </div>
         )}
 
-        <div className="flex justify-end gap-2">
-          <button
+        <DialogFooter>
+          <Button
             type="button"
+            variant="outline"
+            size="sm"
             onClick={onClose}
             disabled={busy}
-            className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+            className="h-8 text-xs"
           >
             {isZh ? "取消" : "Cancel"}
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
+            size="sm"
             onClick={() => void handleSubmit()}
             disabled={busy}
-            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+            className="h-8 text-xs font-semibold"
           >
             {busy ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -782,10 +836,10 @@ function ExtractModal({ folders, initialFolder, onClose, onExtracted }: ExtractM
               : isZh
                 ? "提取并生成笔记"
                 : "Extract & Create Note"}
-          </button>
-        </div>
-      </div>
-    </div>
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -799,13 +853,21 @@ type DialogState =
   | { kind: "rename-folder"; path: string }
   | { kind: "refine" };
 
-export function KnowledgeView() {
+export interface KnowledgeViewProps {
+  initialTree?: KnowledgeTreeResponse | null;
+}
+
+export function KnowledgeView({ initialTree }: KnowledgeViewProps = {}) {
   const { locale } = useI18n();
   const isZh = locale === "zh";
 
-  const [treeData, setTreeData] = useState<KnowledgeTreeResponse | null>(null);
+  const [treeData, setTreeData] = useState<KnowledgeTreeResponse | null>(
+    initialTree ?? null,
+  );
   const [treeLoading, setTreeLoading] = useState(false);
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(() =>
+    defaultExpandedPaths(initialTree),
+  );
   const [searchQuery, setSearchQuery] = useState("");
 
   const [note, setNote] = useState<KnowledgeNote | null>(null);
@@ -826,7 +888,7 @@ export function KnowledgeView() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const initialisedRef = useRef(false);
+  const initialisedRef = useRef(Boolean(initialTree));
   const dirty = editorContent !== baseline;
 
   const expandPaths = useCallback((paths: string[]) => {
@@ -854,10 +916,7 @@ export function KnowledgeView() {
       setTreeData(parsed);
       if (!initialisedRef.current) {
         initialisedRef.current = true;
-        const topFolders = (parsed.tree || [])
-          .filter((node) => node.kind === "folder")
-          .map((node) => node.path);
-        setExpanded(new Set(topFolders));
+        setExpanded(defaultExpandedPaths(parsed));
       }
       return parsed;
     } catch (err) {
@@ -1217,24 +1276,23 @@ export function KnowledgeView() {
       return (
         <div key={node.path}>
           <div
-            className={`group flex items-center gap-1 rounded-md pr-1 transition ${
-              isSelected ? "bg-blue-50 text-blue-700" : "text-slate-700 hover:bg-slate-50"
-            }`}
+            className={cn(
+              "group flex items-center gap-1 rounded-md pr-1 transition",
+              isSelected ? "bg-blue-50 text-blue-700" : "text-slate-700 hover:bg-slate-50",
+            )}
             style={{ paddingLeft: 8 + depth * 14 }}
           >
             {isFolder ? (
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon"
                 onClick={() => toggleFolder(node.path)}
-                className="grid h-5 w-5 shrink-0 place-items-center rounded text-slate-400 hover:text-slate-700"
+                className="h-5 w-5 shrink-0 text-slate-400 hover:text-slate-700 [&_svg]:size-3.5"
                 aria-label={open ? "Collapse folder" : "Expand folder"}
               >
-                {open ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5" />
-                )}
-              </button>
+                {open ? <ChevronDown /> : <ChevronRight />}
+              </Button>
             ) : (
               <span className="h-5 w-5 shrink-0" />
             )}
@@ -1258,16 +1316,20 @@ export function KnowledgeView() {
                 <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
               )}
               <span
-                className={`truncate text-[12.5px] ${
-                  isFolder || isSelected ? "font-semibold" : "font-medium"
-                }`}
+                className={cn(
+                  "truncate text-[12.5px]",
+                  isFolder || isSelected ? "font-semibold" : "font-medium",
+                )}
               >
                 {isFolder ? node.name : node.name.replace(/\.md$/i, "")}
               </span>
               {!isFolder && node.ai_extracted && (
-                <span className="shrink-0 rounded bg-blue-100 px-1 py-px text-[9px] font-semibold uppercase text-blue-700">
+                <Badge
+                  variant="secondary"
+                  className="h-4 shrink-0 rounded px-1 py-0 text-[9px] font-semibold uppercase text-blue-700"
+                >
                   AI
-                </span>
+                </Badge>
               )}
             </button>
 
@@ -1275,48 +1337,58 @@ export function KnowledgeView() {
             <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
               {isFolder ? (
                 <>
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="icon"
                     onClick={() => setDialog({ kind: "new-folder", parent: node.path })}
-                    className="grid h-5 w-5 place-items-center rounded text-slate-400 hover:bg-blue-50 hover:text-blue-600"
+                    className="h-5 w-5 text-slate-400 hover:bg-blue-50 hover:text-blue-600 [&_svg]:size-3"
                     title={isZh ? "新建子文件夹" : "New subfolder"}
                   >
-                    <FolderPlus className="h-3 w-3" />
-                  </button>
-                  <button
+                    <FolderPlus />
+                  </Button>
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="icon"
                     onClick={() => setDialog({ kind: "new-note", parent: node.path })}
-                    className="grid h-5 w-5 place-items-center rounded text-slate-400 hover:bg-blue-50 hover:text-blue-600"
+                    className="h-5 w-5 text-slate-400 hover:bg-blue-50 hover:text-blue-600 [&_svg]:size-3"
                     title={isZh ? "在此文件夹新建笔记" : "New note here"}
                   >
-                    <FilePlus2 className="h-3 w-3" />
-                  </button>
-                  <button
+                    <FilePlus2 />
+                  </Button>
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="icon"
                     onClick={() => setDialog({ kind: "rename-folder", path: node.path })}
-                    className="grid h-5 w-5 place-items-center rounded text-slate-400 hover:bg-blue-50 hover:text-blue-600"
+                    className="h-5 w-5 text-slate-400 hover:bg-blue-50 hover:text-blue-600 [&_svg]:size-3"
                     title={isZh ? "重命名文件夹" : "Rename folder"}
                   >
-                    <Pencil className="h-3 w-3" />
-                  </button>
-                  <button
+                    <Pencil />
+                  </Button>
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="icon"
                     onClick={() => void handleDeleteFolder(node)}
-                    className="grid h-5 w-5 place-items-center rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                    className="h-5 w-5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 [&_svg]:size-3"
                     title={isZh ? "删除文件夹" : "Delete folder"}
                   >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
+                    <Trash2 />
+                  </Button>
                 </>
               ) : (
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon"
                   onClick={() => void handleDeleteNote(node)}
-                  className="grid h-5 w-5 place-items-center rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                  className="h-5 w-5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 [&_svg]:size-3"
                   title={isZh ? "删除笔记" : "Delete note"}
                 >
-                  <Trash2 className="h-3 w-3" />
-                </button>
+                  <Trash2 />
+                </Button>
               )}
             </div>
           </div>
@@ -1342,6 +1414,15 @@ export function KnowledgeView() {
 
   const previewPlaceholder = isZh ? "空白笔记，开始输入 Markdown 吧…" : "Empty note. Start typing Markdown…";
 
+  const viewModes = [
+    { id: "edit", label: isZh ? "编辑" : "Edit", icon: Pencil },
+    { id: "split", label: isZh ? "分屏" : "Split", icon: SplitSquareHorizontal },
+    { id: "preview", label: isZh ? "预览" : "Preview", icon: Eye },
+  ] as const;
+
+  const editorClassName =
+    "h-full w-full flex-1 resize-none rounded-none border-0 bg-white px-4 py-3 font-mono text-[13px] leading-relaxed text-slate-800 shadow-none placeholder:text-slate-400 focus-visible:ring-0 focus-visible:ring-offset-0";
+
   /* ---------------- render ---------------- */
 
   return (
@@ -1350,72 +1431,84 @@ export function KnowledgeView() {
       <aside className="flex w-[280px] shrink-0 flex-col border-r border-slate-200 bg-white">
         <div className="space-y-2 border-b border-slate-200 p-3">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5">
-              <BookOpen className="h-4 w-4 text-blue-600" />
+            <div className="flex min-w-0 items-center gap-1.5">
+              <BookOpen className="h-4 w-4 shrink-0 text-blue-600" />
               <span className="text-[13px] font-bold text-slate-900">
                 {isZh ? "知识" : "Knowledge"}
               </span>
-              <span className="text-[10.5px] text-slate-400">
+              <Badge
+                variant="secondary"
+                className="shrink-0 px-1.5 py-0 text-[10px] font-medium text-slate-500"
+              >
                 {totalFolders} {isZh ? "文件夹" : "folders"} · {totalFiles} {isZh ? "笔记" : "notes"}
-              </span>
+              </Badge>
             </div>
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon"
               onClick={() => void refreshTree()}
               disabled={treeLoading}
-              className="grid h-6 w-6 place-items-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50"
+              className="h-6 w-6 shrink-0 text-slate-400 hover:text-slate-700 [&_svg]:size-3.5"
               title={isZh ? "刷新" : "Refresh"}
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${treeLoading ? "animate-spin" : ""}`} />
-            </button>
+              <RefreshCw className={treeLoading ? "animate-spin" : ""} />
+            </Button>
           </div>
 
-          <div className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1.5 focus-within:border-blue-600">
-            <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-            <input
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <Input
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={isZh ? "搜索文件夹 / 笔记 / 标签…" : "Filter folders / notes / tags…"}
-              className="w-full bg-transparent text-[12px] text-slate-800 outline-none placeholder:text-slate-400"
+              className="h-8 pl-7 pr-7 text-[12px] text-slate-800"
             />
             {searchQuery && (
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon"
                 onClick={() => setSearchQuery("")}
-                className="text-slate-400 hover:text-slate-700"
+                className="absolute right-1 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400 hover:text-slate-700 [&_svg]:size-3"
               >
-                <X className="h-3 w-3" />
-              </button>
+                <X />
+              </Button>
             )}
           </div>
 
           <div className="flex gap-1.5">
-            <button
+            <Button
               type="button"
+              variant="outline"
+              size="sm"
               onClick={() => setDialog({ kind: "new-folder", parent: "" })}
-              className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[11.5px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+              className="h-8 flex-1 px-2 text-[11.5px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 [&_svg]:size-3.5"
             >
-              <FolderPlus className="h-3.5 w-3.5" />
+              <FolderPlus />
               {isZh ? "文件夹" : "Folder"}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
+              variant="outline"
+              size="sm"
               onClick={() => setDialog({ kind: "new-note", parent: "" })}
-              className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[11.5px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+              className="h-8 flex-1 px-2 text-[11.5px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 [&_svg]:size-3.5"
             >
-              <FilePlus2 className="h-3.5 w-3.5" />
+              <FilePlus2 />
               {isZh ? "笔记" : "Note"}
-            </button>
+            </Button>
           </div>
 
-          <button
+          <Button
             type="button"
+            size="sm"
             onClick={() => setShowExtract(true)}
-            className="flex w-full items-center justify-center gap-1.5 rounded-md bg-blue-600 px-3 py-2 text-[12px] font-semibold text-white shadow-sm transition hover:bg-blue-700"
+            className="h-8 w-full text-xs font-semibold shadow-sm [&_svg]:size-3.5"
           >
-            <Upload className="h-3.5 w-3.5" />
+            <Upload />
             {isZh ? "上传提取" : "Upload & Extract"}
-          </button>
+          </Button>
         </div>
 
         <div className="flex-1 overflow-y-auto px-1.5 py-2">
@@ -1452,14 +1545,15 @@ export function KnowledgeView() {
                       </>
                     )}
                   </p>
-                  <button
+                  <Button
                     type="button"
+                    size="sm"
                     onClick={() => setShowExtract(true)}
-                    className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-blue-700"
+                    className="mt-4 h-8 text-[11.5px] font-semibold [&_svg]:size-3.5"
                   >
-                    <Upload className="h-3.5 w-3.5" />
+                    <Upload />
                     {isZh ? "上传提取第一篇笔记" : "Upload & extract first note"}
-                  </button>
+                  </Button>
                 </>
               )}
             </div>
@@ -1474,13 +1568,15 @@ export function KnowledgeView() {
         {error && (
           <div className="flex items-start justify-between gap-2 border-b border-rose-200 bg-rose-50 px-4 py-2 text-[11.5px] text-rose-700">
             <span className="break-all">{error}</span>
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon"
               onClick={() => setError(null)}
-              className="shrink-0 rounded p-0.5 text-rose-400 hover:bg-rose-100 hover:text-rose-700"
+              className="h-5 w-5 shrink-0 text-rose-400 hover:bg-rose-100 hover:text-rose-700 [&_svg]:size-3.5"
             >
-              <X className="h-3.5 w-3.5" />
-            </button>
+              <X />
+            </Button>
           </div>
         )}
 
@@ -1518,7 +1614,7 @@ export function KnowledgeView() {
               <div className="flex min-w-0 flex-1 items-center gap-1.5">
                 {renaming ? (
                   <>
-                    <input
+                    <Input
                       autoFocus
                       value={renameValue}
                       onChange={(e) => setRenameValue(e.target.value)}
@@ -1530,25 +1626,28 @@ export function KnowledgeView() {
                           setRenaming(false);
                         }
                       }}
-                      className="min-w-0 flex-1 rounded-md border border-blue-500 bg-white px-2 py-1 font-mono text-[11.5px] text-slate-800 outline-none"
+                      className="h-7 min-w-0 flex-1 border-blue-500 font-mono text-[11.5px] text-slate-800"
                     />
-                    <button
+                    <Button
                       type="button"
+                      size="icon"
                       onClick={() => void confirmRenameNote()}
                       disabled={saving}
-                      className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                      className="h-6 w-6 shrink-0 [&_svg]:size-3.5"
                       title={isZh ? "确认重命名" : "Confirm rename"}
                     >
-                      <Check className="h-3.5 w-3.5" />
-                    </button>
-                    <button
+                      <Check />
+                    </Button>
+                    <Button
                       type="button"
+                      variant="outline"
+                      size="icon"
                       onClick={() => setRenaming(false)}
-                      className="grid h-6 w-6 shrink-0 place-items-center rounded-md border border-slate-200 text-slate-500 hover:bg-slate-50"
+                      className="h-6 w-6 shrink-0 text-slate-500 [&_svg]:size-3.5"
                       title={isZh ? "取消" : "Cancel"}
                     >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+                      <X />
+                    </Button>
                   </>
                 ) : (
                   <>
@@ -1569,11 +1668,12 @@ export function KnowledgeView() {
                                   expandPaths([cumulative]);
                                 }
                               }}
-                              className={`truncate rounded px-1 py-0.5 transition hover:bg-slate-100 ${
+                              className={cn(
+                                "truncate rounded px-1 py-0.5 transition hover:bg-slate-100",
                                 isLast
                                   ? "font-semibold text-slate-800"
-                                  : "text-slate-500 hover:text-slate-800"
-                              }`}
+                                  : "text-slate-500 hover:text-slate-800",
+                              )}
                               title={isLast ? (isZh ? "点击重命名路径" : "Click to rename path") : cumulative}
                             >
                               {segment}
@@ -1582,17 +1682,19 @@ export function KnowledgeView() {
                         );
                       })}
                     </div>
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost"
+                      size="icon"
                       onClick={() => {
                         setRenameValue(note.path);
                         setRenaming(true);
                       }}
-                      className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                      className="h-6 w-6 shrink-0 text-slate-400 hover:text-slate-700 [&_svg]:size-3"
                       title={isZh ? "重命名笔记路径" : "Rename note path"}
                     >
-                      <Pencil className="h-3 w-3" />
-                    </button>
+                      <Pencil />
+                    </Button>
                     {dirty && (
                       <span
                         className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
@@ -1605,62 +1707,54 @@ export function KnowledgeView() {
 
               <div className="flex shrink-0 items-center gap-1.5">
                 {/* View mode switcher */}
-                <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
-                  {(
-                    [
-                      { id: "edit", label: isZh ? "编辑" : "Edit", icon: Pencil },
-                      { id: "split", label: isZh ? "分屏" : "Split", icon: SplitSquareHorizontal },
-                      { id: "preview", label: isZh ? "预览" : "Preview", icon: Eye },
-                    ] as const
-                  ).map((mode) => {
-                    const Icon = mode.icon;
-                    const active = viewMode === mode.id;
-                    return (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        onClick={() => setViewMode(mode.id)}
-                        className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition ${
-                          active
-                            ? "bg-white text-blue-700 shadow-sm"
-                            : "text-slate-500 hover:text-slate-800"
-                        }`}
-                      >
-                        <Icon className="h-3 w-3" />
-                        {mode.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                <Tabs
+                  value={viewMode}
+                  onValueChange={(value) => setViewMode(value as "edit" | "split" | "preview")}
+                >
+                  <TabsList className="h-7 rounded-md p-0.5 text-[11px]">
+                    {viewModes.map((mode) => {
+                      const Icon = mode.icon;
+                      return (
+                        <TabsTrigger
+                          key={mode.id}
+                          value={mode.id}
+                          className="h-6 gap-1 px-2 text-[11px] text-slate-500 hover:text-slate-800 data-[state=active]:text-blue-700"
+                        >
+                          <Icon className="h-3 w-3" />
+                          {mode.label}
+                        </TabsTrigger>
+                      );
+                    })}
+                  </TabsList>
+                </Tabs>
 
-                <button
+                <Button
                   type="button"
+                  variant="outline"
+                  size="sm"
                   onClick={() => setDialog({ kind: "refine" })}
                   disabled={refining || saving}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50"
+                  className="h-7 px-2.5 text-[11.5px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 [&_svg]:size-3.5"
                 >
                   {refining ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="animate-spin" />
                   ) : (
-                    <Sparkles className="h-3.5 w-3.5 text-blue-600" />
+                    <Sparkles className="text-blue-600" />
                   )}
                   {refining ? (isZh ? "提炼中…" : "Refining…") : isZh ? "AI 提炼" : "Refine"}
-                </button>
+                </Button>
 
-                <button
+                <Button
                   type="button"
+                  size="sm"
                   onClick={() => void saveNote()}
                   disabled={saving || !dirty}
-                  className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-3 py-1.5 text-[11.5px] font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-50"
+                  className="h-7 px-3 text-[11.5px] font-semibold shadow-sm [&_svg]:size-3.5"
                   title="⌘/Ctrl + S"
                 >
-                  {saving ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Save className="h-3.5 w-3.5" />
-                  )}
+                  {saving ? <Loader2 className="animate-spin" /> : <Save />}
                   {isZh ? "保存" : "Save"}
-                </button>
+                </Button>
               </div>
             </div>
 
@@ -1668,29 +1762,37 @@ export function KnowledgeView() {
             {notice && (
               <div className="flex items-center justify-between border-b border-emerald-200 bg-emerald-50 px-4 py-1.5 text-[11px] text-emerald-700">
                 <span>{notice}</span>
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon"
                   onClick={() => setNotice(null)}
-                  className="rounded p-0.5 text-emerald-500 hover:bg-emerald-100"
+                  className="h-5 w-5 text-emerald-500 hover:bg-emerald-100 [&_svg]:size-3"
                 >
-                  <X className="h-3 w-3" />
-                </button>
+                  <X />
+                </Button>
               </div>
             )}
 
             {hasMeta && (
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-slate-200 bg-slate-50/50 px-4 py-2 text-[11px] text-slate-500">
                 {note.ai_extracted && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-700">
+                  <Badge
+                    variant="secondary"
+                    className="gap-1 px-2 py-0.5 text-[10px] font-semibold text-blue-700"
+                  >
                     <Sparkles className="h-2.5 w-2.5" />
                     {isZh ? "AI 提取" : "AI extracted"}
-                  </span>
+                  </Badge>
                 )}
                 {note.source_filename && (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600">
+                  <Badge
+                    variant="outline"
+                    className="gap-1 bg-white px-2 py-0.5 text-[10px] font-normal text-slate-600"
+                  >
                     <FileText className="h-2.5 w-2.5 text-slate-400" />
                     {note.source_filename}
-                  </span>
+                  </Badge>
                 )}
                 {note.summary && (
                   <span className="min-w-0 max-w-full basis-full truncate text-slate-600 sm:basis-auto sm:flex-1">
@@ -1700,12 +1802,13 @@ export function KnowledgeView() {
                 {note.tags.length > 0 && (
                   <span className="flex flex-wrap items-center gap-1">
                     {note.tags.map((tag) => (
-                      <span
+                      <Badge
                         key={tag}
-                        className="rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-medium text-blue-700"
+                        variant="secondary"
+                        className="border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-medium text-blue-700"
                       >
                         #{tag}
-                      </span>
+                      </Badge>
                     ))}
                   </span>
                 )}
@@ -1733,21 +1836,21 @@ export function KnowledgeView() {
                   {isZh ? "加载笔记中…" : "Loading note…"}
                 </div>
               ) : viewMode === "edit" ? (
-                <textarea
+                <Textarea
                   value={editorContent}
                   onChange={(e) => setEditorContent(e.target.value)}
                   spellCheck={false}
                   placeholder={previewPlaceholder}
-                  className="h-full w-full flex-1 resize-none bg-white px-4 py-3 font-mono text-[13px] leading-relaxed text-slate-800 outline-none placeholder:text-slate-400"
+                  className={editorClassName}
                 />
               ) : viewMode === "split" ? (
                 <div className="grid min-h-0 flex-1 grid-cols-2 divide-x divide-slate-200">
-                  <textarea
+                  <Textarea
                     value={editorContent}
                     onChange={(e) => setEditorContent(e.target.value)}
                     spellCheck={false}
                     placeholder={previewPlaceholder}
-                    className="h-full w-full resize-none bg-white px-4 py-3 font-mono text-[13px] leading-relaxed text-slate-800 outline-none placeholder:text-slate-400"
+                    className={editorClassName}
                   />
                   <div className="min-h-0 overflow-y-auto bg-white">
                     {editorContent.trim() ? (

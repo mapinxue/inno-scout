@@ -1,6 +1,10 @@
 "use client";
 
 import { CheckCircle2, CircleSlash, Cpu } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import { cn } from "@/lib/utils";
 import type { EngineInfo, RuntimeEngine } from "@/types/patrol";
 
 export const ENGINE_KINDS: RuntimeEngine[] = ["builtin", "codex", "claude_code"];
@@ -62,10 +66,10 @@ export function EngineSelector({
   return (
     <div>
       {!hideTitle && (
-        <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-[#3e3446]">
-          <Cpu className="h-3.5 w-3.5 text-[#2563eb]" />
+        <Label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+          <Cpu className="h-3.5 w-3.5 text-primary" />
           {title ?? (isZh ? "执行引擎" : "Execution Engine")}
-        </div>
+        </Label>
       )}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         {options.map((eng) => {
@@ -73,43 +77,57 @@ export function EngineSelector({
           const version =
             eng.available && eng.version ? `v${eng.version.replace(/^v/i, "")}` : "";
           return (
-            <button
+            <Button
               key={eng.kind}
               type="button"
+              variant="outline"
               onClick={() => onChange(eng.kind)}
               aria-pressed={selected}
-              className={`rounded-md border px-3 py-2 text-left transition ${
+              className={cn(
+                "h-auto flex-col items-stretch justify-start gap-1 whitespace-normal rounded-md px-3 py-2 text-left font-normal shadow-none",
                 selected
-                  ? "border-[#2563eb] bg-[#eff6ff] shadow-xs"
-                  : "border-[#e2dfec] bg-white hover:border-[#93c5fd] hover:bg-[#faf9fc]"
-              }`}
+                  ? "border-primary bg-primary/5 ring-1 ring-primary hover:bg-primary/5"
+                  : "border-border bg-white hover:border-primary/40 hover:bg-slate-50",
+              )}
             >
-              <div className="flex items-center justify-between gap-1.5">
+              <span className="flex w-full items-center justify-between gap-1.5">
                 <span
-                  className={`text-xs font-semibold ${
-                    selected ? "text-[#1d4ed8]" : "text-[#1d1729]"
-                  }`}
+                  className={cn(
+                    "text-xs font-semibold",
+                    selected ? "text-primary" : "text-foreground",
+                  )}
                 >
                   {engineLabel(eng.kind, isZh)}
                 </span>
                 {eng.available ? (
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
                 ) : (
-                  <CircleSlash className="h-3.5 w-3.5 shrink-0 text-[#b2abc2]" />
+                  <CircleSlash className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                 )}
-              </div>
-              <div className="mt-0.5 text-[10.5px] leading-snug text-[#6e6580]">
-                {eng.available
-                  ? version || (eng.detail || ENGINE_HINTS[eng.kind][isZh ? "zh" : "en"])
-                  : isZh
-                    ? "不可用（未检测到 CLI）"
-                    : "Unavailable (CLI not found)"}
-              </div>
-            </button>
+              </span>
+              <span className="flex w-full flex-wrap items-center gap-1 text-[10.5px] leading-snug text-muted-foreground">
+                {eng.available ? (
+                  <>
+                    {version && (
+                      <Badge variant="secondary" className="px-1.5 py-0 text-[9.5px] font-medium">
+                        {version}
+                      </Badge>
+                    )}
+                    <span className="break-words">
+                      {eng.detail || ENGINE_HINTS[eng.kind][isZh ? "zh" : "en"]}
+                    </span>
+                  </>
+                ) : (
+                  <span>
+                    {isZh ? "不可用（未检测到 CLI）" : "Unavailable (CLI not found)"}
+                  </span>
+                )}
+              </span>
+            </Button>
           );
         })}
       </div>
-      {hint && <p className="mt-1.5 text-[11px] text-[#8b829c]">{hint}</p>}
+      {hint && <p className="mt-1.5 text-[11px] text-muted-foreground">{hint}</p>}
     </div>
   );
 }

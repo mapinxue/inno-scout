@@ -12,6 +12,11 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
+import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Separator } from "@/components/ui/separator";
 import type { KnowledgeNode, KnowledgeTreeResponse } from "@/types/knowledge";
 
 interface KnowledgeMountPickerProps {
@@ -33,6 +38,10 @@ function collectFolders(nodes: KnowledgeNode[], acc: string[] = []): string[] {
     }
   }
   return acc;
+}
+
+function checkboxId(path: string): string {
+  return `knowledge-mount-${path.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
 }
 
 export function KnowledgeMountPicker({
@@ -133,39 +142,42 @@ export function KnowledgeMountPicker({
       const covered = isCovered(node.path);
       const open = expanded.has(node.path);
       const indent = compact ? 10 + depth * 12 : 12 + depth * 14;
+      const id = checkboxId(node.path);
 
       return (
         <div key={node.path}>
           <div
-            className={`group flex items-center gap-1 rounded-md pr-1.5 hover:bg-slate-50 ${
-              compact ? "py-[3px]" : "py-1"
-            }`}
+            className={cn(
+              "group flex items-center gap-1 rounded-md pr-1.5 hover:bg-slate-50",
+              compact ? "py-[3px]" : "py-1",
+            )}
             style={{ paddingLeft: indent }}
           >
             {isFolder ? (
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon"
                 onClick={() => toggleExpanded(node.path)}
-                className="grid h-4 w-4 shrink-0 place-items-center rounded text-slate-400 hover:text-slate-700"
+                className="h-4 w-4 shrink-0 text-slate-400 hover:text-slate-700 [&_svg]:size-3.5"
                 aria-label={open ? "Collapse" : "Expand"}
               >
-                {open ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5" />
-                )}
-              </button>
+                {open ? <ChevronDown /> : <ChevronRight />}
+              </Button>
             ) : (
               <span className="h-4 w-4 shrink-0" />
             )}
 
-            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5">
-              <input
-                type="checkbox"
+            <label
+              htmlFor={id}
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5"
+            >
+              <Checkbox
+                id={id}
                 checked={checked || covered}
                 disabled={covered}
-                onChange={() => toggle(node.path, node.kind)}
-                className="h-3.5 w-3.5 shrink-0 rounded border-slate-300 accent-blue-600"
+                onCheckedChange={() => toggle(node.path, node.kind)}
+                className="h-3.5 w-3.5 shrink-0"
               />
               {isFolder ? (
                 open ? (
@@ -177,17 +189,22 @@ export function KnowledgeMountPicker({
                 <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
               )}
               <span
-                className={`truncate ${compact ? "text-[11.5px]" : "text-xs"} ${
-                  isFolder ? "font-medium text-slate-700" : "text-slate-600"
-                }`}
+                className={cn(
+                  "truncate",
+                  compact ? "text-[11.5px]" : "text-xs",
+                  isFolder ? "font-medium text-slate-700" : "text-slate-600",
+                )}
                 title={node.path}
               >
                 {isFolder ? node.name : node.name.replace(/\.md$/i, "")}
               </span>
               {!isFolder && node.ai_extracted && (
-                <span className="shrink-0 rounded bg-blue-50 px-1 py-px text-[9px] font-semibold uppercase text-blue-600">
+                <Badge
+                  variant="secondary"
+                  className="h-4 shrink-0 rounded px-1 py-0 text-[9px] font-semibold uppercase text-blue-600"
+                >
                   AI
-                </span>
+                </Badge>
               )}
             </label>
           </div>
@@ -199,43 +216,62 @@ export function KnowledgeMountPicker({
   };
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-white">
+    <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
       <div
-        className={`flex items-center justify-between gap-2 border-b border-slate-200 ${
-          compact ? "px-2.5 py-1.5" : "px-3 py-2"
-        }`}
+        className={cn(
+          "flex items-center justify-between gap-2",
+          compact ? "px-2.5 py-1.5" : "px-3 py-2",
+        )}
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <BookOpen className="h-3.5 w-3.5 shrink-0 text-blue-600" />
-          <span className={`truncate font-semibold text-slate-800 ${compact ? "text-[11.5px]" : "text-xs"}`}>
+          <span
+            className={cn(
+              "truncate font-semibold text-slate-800",
+              compact ? "text-[11.5px]" : "text-xs",
+            )}
+          >
             {title || (isZh ? "挂载知识（文件夹 / 笔记）" : "Mount knowledge (folders / notes)")}
           </span>
           {value.length > 0 && (
-            <span className="shrink-0 rounded-full bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700">
+            <Badge
+              variant="secondary"
+              className="shrink-0 px-1.5 py-0 text-[10px] font-semibold text-blue-700"
+            >
               {isZh ? `已挂载 ${value.length} 项` : `${value.length} mounted`}
-            </span>
+            </Badge>
           )}
         </div>
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="icon"
           onClick={() => void loadTree()}
           disabled={loading}
-          className="grid h-5 w-5 shrink-0 place-items-center rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50"
+          className="h-5 w-5 shrink-0 text-slate-400 hover:text-slate-700 [&_svg]:size-3"
           title={isZh ? "刷新目录" : "Refresh tree"}
         >
-          <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-        </button>
+          <RefreshCw className={loading ? "animate-spin" : ""} />
+        </Button>
       </div>
+
+      <Separator />
 
       {/* 已选挂载 chips */}
       {value.length > 0 && (
-        <div className={`flex flex-wrap gap-1 border-b border-slate-200 bg-slate-50/60 ${compact ? "px-2 py-1.5" : "px-3 py-2"}`}>
+        <div
+          className={cn(
+            "flex flex-wrap gap-1 border-b border-slate-200 bg-slate-50/60",
+            compact ? "px-2 py-1.5" : "px-3 py-2",
+          )}
+        >
           {value.map((path) => {
             const isFolder = kindByPath.get(path) === "folder";
             return (
-              <span
+              <Badge
                 key={path}
-                className="inline-flex max-w-full items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10.5px] font-medium text-blue-700"
+                variant="secondary"
+                className="max-w-full gap-1 border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10.5px] font-medium text-blue-700"
                 title={path}
               >
                 {isFolder ? (
@@ -244,34 +280,37 @@ export function KnowledgeMountPicker({
                   <FileText className="h-3 w-3 shrink-0" />
                 )}
                 <span className="truncate">{path}</span>
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon"
                   onClick={() => removeChip(path)}
-                  className="grid h-3.5 w-3.5 shrink-0 place-items-center rounded-full text-blue-500 hover:bg-blue-100 hover:text-blue-800"
+                  className="h-3.5 w-3.5 shrink-0 rounded-full p-0 text-blue-500 hover:bg-blue-100 hover:text-blue-800 [&_svg]:size-2.5"
                   aria-label={`Remove ${path}`}
                 >
-                  <X className="h-2.5 w-2.5" />
-                </button>
-              </span>
+                  <X />
+                </Button>
+              </Badge>
             );
           })}
         </div>
       )}
 
       {error && (
-        <div className={`text-[11px] text-rose-600 ${compact ? "px-2.5 py-1.5" : "px-3 py-2"}`}>
+        <div className={cn("text-[11px] text-rose-600", compact ? "px-2.5 py-1.5" : "px-3 py-2")}>
           {isZh ? "加载知识目录失败：" : "Failed to load knowledge tree: "}
           {error}
         </div>
       )}
 
       <div
-        className={`overflow-y-auto py-1 ${
-          compact ? "max-h-36" : "max-h-56"
-        }`}
+        className={cn(
+          "overflow-y-auto py-1",
+          compact ? "max-h-36" : "max-h-56",
+        )}
       >
         {!loading && tree.length === 0 && !error && (
-          <div className={`text-[11px] text-slate-400 ${compact ? "px-2.5 py-3" : "px-3 py-4"}`}>
+          <div className={cn("text-[11px] text-slate-400", compact ? "px-2.5 py-3" : "px-3 py-4")}>
             {isZh
               ? "暂无知识文件夹或笔记，请先到「知识」页面创建。"
               : "No knowledge folders or notes yet. Create some in the Knowledge page first."}
@@ -281,11 +320,14 @@ export function KnowledgeMountPicker({
       </div>
 
       {!compact && folders.length > 0 && (
-        <div className="border-t border-slate-200 px-3 py-1.5 text-[10.5px] text-slate-400">
-          {isZh
-            ? "勾选文件夹会递归挂载其中所有 .md 笔记；也可单独勾选具体笔记。"
-            : "Checking a folder recursively mounts all .md notes inside; you can also pick individual notes."}
-        </div>
+        <>
+          <Separator />
+          <div className="px-3 py-1.5 text-[10.5px] text-slate-400">
+            {isZh
+              ? "勾选文件夹会递归挂载其中所有 .md 笔记；也可单独勾选具体笔记。"
+              : "Checking a folder recursively mounts all .md notes inside; you can also pick individual notes."}
+          </div>
+        </>
       )}
     </div>
   );

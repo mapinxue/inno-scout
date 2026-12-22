@@ -13,8 +13,42 @@ import {
   Save,
   Terminal,
   Trash2,
-  X,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/i18n/I18nProvider";
 import type {
   PluginExecutionResult,
@@ -24,18 +58,63 @@ import type {
 } from "@/types/patrol";
 
 interface PluginsViewProps {
-  plugins: PluginRecord[];
-  runtimeEnv: RuntimeEnvStatus | null;
-  onRefresh: () => void;
+  plugins?: PluginRecord[];
+  runtimeEnv?: RuntimeEnvStatus | null;
+  initialPlugins?: PluginRecord[];
+  initialEnvVars?: RuntimeEnvStatus | null;
+  onRefresh?: () => void;
 }
 
 type EditorTab = "md" | "code" | "keys" | "test";
 
-export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps) {
+export function PluginsView({
+  plugins,
+  runtimeEnv,
+  initialPlugins,
+  initialEnvVars,
+  onRefresh,
+}: PluginsViewProps) {
   const { locale } = useI18n();
   const isZh = locale === "zh";
 
-  const [selectedId, setSelectedId] = useState<number | null>(plugins[0]?.id ?? null);
+  const [localPlugins, setLocalPlugins] = useState<PluginRecord[]>(
+    initialPlugins ?? plugins ?? [],
+  );
+  const [localEnv, setLocalEnv] = useState<RuntimeEnvStatus | null>(
+    initialEnvVars ?? runtimeEnv ?? null,
+  );
+  const pluginList = plugins ?? localPlugins;
+  const envStatus = runtimeEnv !== undefined ? runtimeEnv : localEnv;
+
+  useEffect(() => {
+    if (plugins === undefined && initialPlugins !== undefined) {
+      setLocalPlugins(initialPlugins);
+    }
+  }, [initialPlugins, plugins]);
+
+  useEffect(() => {
+    if (runtimeEnv === undefined && initialEnvVars !== undefined) {
+      setLocalEnv(initialEnvVars);
+    }
+  }, [initialEnvVars, runtimeEnv]);
+
+  const refresh = async () => {
+    if (onRefresh) {
+      onRefresh();
+      return;
+    }
+    try {
+      const res = await fetch("/api/plugins", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data.plugins)) setLocalPlugins(data.plugins);
+      if (data.runtime_env !== undefined) setLocalEnv(data.runtime_env ?? null);
+    } catch {
+      // Silently ignore refresh failures; mutations surface their own errors.
+    }
+  };
+
+  const [selectedId, setSelectedId] = useState<number | null>(pluginList[0]?.id ?? null);
   const [tab, setTab] = useState<EditorTab>("md");
   const [showCreate, setShowCreate] = useState(false);
 
@@ -46,7 +125,7 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
   const [creating, setCreating] = useState(false);
 
   // 编辑状态
-  const selected = plugins.find((p) => p.id === selectedId) ?? plugins[0] ?? null;
+  const selected = pluginList.find((p) => p.id === selectedId) ?? pluginList[0] ?? null;
   const [editName, setEditName] = useState("");
   const [editDesc, setEditDesc] = useState("");
   const [editRuntime, setEditRuntime] = useState<PluginRuntime>("python");
@@ -111,7 +190,7 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
       setNewName("");
       setNewDesc("");
       setSelectedId(data.plugin.id);
-      onRefresh();
+      void refresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -141,7 +220,7 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
       setNotice(isZh ? "插件已保存。" : "Plugin saved.");
-      onRefresh();
+      void refresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -155,7 +234,7 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
       const res = await fetch(`/api/plugins/${id}`, { method: "DELETE" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       if (selectedId === id) setSelectedId(null);
-      onRefresh();
+      void refresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -184,7 +263,7 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
       setSecretVal("");
       setSecretDesc("");
       setNotice(isZh ? "环境变量已保存。" : "Environment variable saved.");
-      onRefresh();
+      void refresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -201,7 +280,7 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
         { method: "DELETE" },
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      onRefresh();
+      void refresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -230,7 +309,7 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
       setTestResult(data.result);
-      onRefresh();
+      void refresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -248,36 +327,30 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
           </h2>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#6e6580]">
             <span>{isZh ? "运行环境：" : "Runtimes:"}</span>
-            <span
-              className={`rounded-full px-2 py-0.5 font-mono font-semibold ${
-                runtimeEnv?.python_available
-                  ? "bg-emerald-50 text-emerald-700"
-                  : "bg-rose-50 text-rose-700"
-              }`}
+            <Badge
+              variant={envStatus?.python_available ? "success" : "outline"}
+              className={
+                envStatus?.python_available
+                  ? "font-mono"
+                  : "border-transparent bg-rose-50 font-mono text-rose-700 ring-1 ring-inset ring-rose-200"
+              }
             >
-              Python {runtimeEnv?.python_version || "?"} {runtimeEnv?.python_available ? "✓" : "✗"}
-            </span>
-            <span
-              className={`rounded-full px-2 py-0.5 font-mono font-semibold ${
-                runtimeEnv?.typescript_available
-                  ? "bg-emerald-50 text-emerald-700"
-                  : "bg-amber-50 text-amber-700"
-              }`}
+              Python {envStatus?.python_version || "?"} {envStatus?.python_available ? "✓" : "✗"}
+            </Badge>
+            <Badge
+              variant={envStatus?.typescript_available ? "success" : "warning"}
+              className="font-mono"
             >
-              TypeScript / Node {runtimeEnv?.typescript_version || "N/A"}{" "}
-              {runtimeEnv?.typescript_available ? "✓" : "✗"}
-            </span>
+              TypeScript / Node {envStatus?.typescript_version || "N/A"}{" "}
+              {envStatus?.typescript_available ? "✓" : "✗"}
+            </Badge>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowCreate(true)}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#2563eb] px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-[#1d4ed8]"
-        >
+        <Button size="sm" onClick={() => setShowCreate(true)}>
           <Plus className="h-3.5 w-3.5" />
           {isZh ? "新建插件" : "New Plugin"}
-        </button>
+        </Button>
       </div>
 
       {errorMsg && (
@@ -297,18 +370,20 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
       {/* 主体左右分栏 */}
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
         {/* 左侧插件列表 */}
-        <div className="overflow-y-auto rounded-md border border-[#e2dfec] bg-white lg:col-span-4">
-          <div className="border-b border-[#e6e4ec] bg-[#faf9fc] px-3.5 py-2 text-[11px] font-semibold text-[#6e6580]">
-            {isZh ? `已安装插件 (${plugins.length})` : `Installed Plugins (${plugins.length})`}
+        <Card className="overflow-y-auto lg:col-span-4">
+          <div className="border-b border-border bg-[#faf9fc] px-3.5 py-2 text-[11px] font-semibold text-[#6e6580]">
+            {isZh
+              ? `已安装插件 (${pluginList.length})`
+              : `Installed Plugins (${pluginList.length})`}
           </div>
-          {plugins.length === 0 ? (
+          {pluginList.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-center text-xs text-[#8b829c]">
               <Puzzle className="mb-2 h-6 w-6 text-[#93c5fd]" />
               {isZh ? "暂无插件，点击右上角新建" : "No plugins yet"}
             </div>
           ) : (
             <div className="divide-y divide-[#efedf5]">
-              {plugins.map((p) => {
+              {pluginList.map((p) => {
                 const active = selected?.id === p.id;
                 return (
                   <div
@@ -320,7 +395,8 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <span
+                        <Badge
+                          variant="secondary"
                           className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
                             p.runtime === "python"
                               ? "bg-sky-100 text-sky-800"
@@ -328,7 +404,7 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
                           }`}
                         >
                           {p.runtime === "python" ? "PY" : "TS"}
-                        </span>
+                        </Badge>
                         <span className="truncate text-xs font-semibold text-[#1d1729]">
                           {p.name}
                         </span>
@@ -339,470 +415,501 @@ export function PluginsView({ plugins, runtimeEnv, onRefresh }: PluginsViewProps
                       <div className="mt-1.5 flex items-center gap-2 text-[10.5px] text-[#8b829c]">
                         <span>Env: {p.secrets.length}</span>
                         <span>•</span>
-                        <span>{p.enabled ? (isZh ? "已启用" : "Enabled") : isZh ? "已停用" : "Disabled"}</span>
+                        <span>
+                          {p.enabled ? (isZh ? "已启用" : "Enabled") : isZh ? "已停用" : "Disabled"}
+                        </span>
                       </div>
                     </div>
 
-                    <button
-                      type="button"
+                    <Button
+                      variant="ghost"
+                      size="icon"
                       onClick={(e) => {
                         e.stopPropagation();
                         void handleDeletePlugin(p.id);
                       }}
-                      className="rounded p-1 text-[#9c94ad] opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100"
+                      className="h-7 w-7 text-[#9c94ad] opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100"
                       title={isZh ? "删除插件" : "Delete plugin"}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    </Button>
                   </div>
                 );
               })}
             </div>
           )}
-        </div>
+        </Card>
 
         {/* 右侧插件工作台 */}
-        <div className="flex flex-col overflow-hidden rounded-md border border-[#e2dfec] bg-white lg:col-span-8">
+        <Card className="flex flex-col overflow-hidden lg:col-span-8">
           {!selected ? (
             <div className="flex flex-1 items-center justify-center text-xs text-[#8b829c]">
               {isZh ? "请在左侧选择一个插件" : "Select a plugin on the left"}
             </div>
           ) : (
-            <>
+            <Tabs
+              value={tab}
+              onValueChange={(v) => setTab(v as EditorTab)}
+              className="flex min-h-0 flex-1 flex-col"
+            >
               {/* 顶部标签栏 + 保存按钮 */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e6e4ec] bg-[#faf9fc] px-3.5 py-2">
-                <div className="inline-flex gap-1">
-                  {(
-                    [
-                      ["md", "plugin.md", FileText],
-                      ["code", isZh ? "脚本与环境" : "Script & Runtime", Code2],
-                      ["keys", `${isZh ? "环境变量" : "Env Vars"} (${selected.secrets.length})`, KeyRound],
-                      ["test", isZh ? "运行测试" : "Run & Test", Terminal],
-                    ] as const
-                  ).map(([id, label, Icon]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => setTab(id)}
-                      className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
-                        tab === id
-                          ? "bg-[#eff6ff] font-semibold text-[#1e40af] ring-1 ring-[#bfdbfe]"
-                          : "text-[#5f5670] hover:bg-white hover:text-[#1d1729]"
-                      }`}
-                    >
-                      <Icon className="h-3.5 w-3.5" />
-                      {label}
-                    </button>
-                  ))}
-                </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-[#faf9fc] px-3.5 py-2">
+                <TabsList className="h-8 bg-transparent p-0">
+                  <TabsTrigger
+                    value="md"
+                    className="gap-1.5 px-2.5 py-1.5 text-xs data-[state=active]:bg-[#eff6ff] data-[state=active]:text-[#1e40af] data-[state=active]:shadow-none"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    plugin.md
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value="code"
+                    className="gap-1.5 px-2.5 py-1.5 text-xs data-[state=active]:bg-[#eff6ff] data-[state=active]:text-[#1e40af] data-[state=active]:shadow-none"
+                  >
+                    <Code2 className="h-3.5 w-3.5" />
+                    {isZh ? "脚本与环境" : "Script & Runtime"}
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value="keys"
+                    className="gap-1.5 px-2.5 py-1.5 text-xs data-[state=active]:bg-[#eff6ff] data-[state=active]:text-[#1e40af] data-[state=active]:shadow-none"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    {isZh ? "环境变量" : "Env Vars"} ({selected.secrets.length})
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value="test"
+                    className="gap-1.5 px-2.5 py-1.5 text-xs data-[state=active]:bg-[#eff6ff] data-[state=active]:text-[#1e40af] data-[state=active]:shadow-none"
+                  >
+                    <Terminal className="h-3.5 w-3.5" />
+                    {isZh ? "运行测试" : "Run & Test"}
+                  </TabsTrigger>
+                </TabsList>
 
                 {(tab === "md" || tab === "code") && (
-                  <button
-                    type="button"
+                  <Button
+                    size="sm"
                     disabled={saving}
                     onClick={() => void handleSavePlugin()}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-[#2563eb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
+                    className="h-7 px-3 text-xs"
                   >
                     <Save className="h-3.5 w-3.5" />
                     {saving ? (isZh ? "保存中..." : "Saving...") : isZh ? "保存更改" : "Save"}
-                  </button>
+                  </Button>
                 )}
               </div>
 
               {/* 标签页内容 */}
               <div className="flex-1 overflow-y-auto p-4">
                 {/* Tab 1: plugin.md */}
-                {tab === "md" && (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <div>
-                        <label className="mb-1 block text-xs font-semibold text-[#3e3446]">
-                          {isZh ? "插件名称" : "Plugin Name"}
-                        </label>
-                        <input
-                          type="text"
-                          value={editName}
-                          onChange={(e) => setEditName(e.target.value)}
-                          className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#2563eb]"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-xs font-semibold text-[#3e3446]">
-                          {isZh ? "简短描述" : "Description"}
-                        </label>
-                        <input
-                          type="text"
-                          value={editDesc}
-                          onChange={(e) => setEditDesc(e.target.value)}
-                          className="w-full rounded-md border border-[#d9d5e3] px-3 py-1.5 text-xs outline-none focus:border-[#2563eb]"
-                        />
-                      </div>
+                <TabsContent value="md" className="mt-0 space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="plugin-name" className="text-xs font-semibold text-[#3e3446]">
+                        {isZh ? "插件名称" : "Plugin Name"}
+                      </Label>
+                      <Input
+                        id="plugin-name"
+                        type="text"
+                        value={editName}
+                        onChange={(e) => setEditName(e.target.value)}
+                        className="h-8 text-xs"
+                      />
                     </div>
-
-                    <div>
-                      <label className="mb-1 block text-xs font-semibold text-[#3e3446]">
-                        plugin.md（{isZh ? "插件能力说明、所需 API Keys 与 AI 契约" : "Plugin Spec & AI Contract"}）
-                      </label>
-                      <textarea
-                        rows={16}
-                        value={editMd}
-                        onChange={(e) => setEditMd(e.target.value)}
-                        className="w-full rounded-md border border-[#d9d5e3] bg-[#faf9fc] p-3 font-mono text-xs leading-relaxed text-[#1d1729] outline-none focus:border-[#2563eb] focus:bg-white"
+                    <div className="space-y-1.5">
+                      <Label htmlFor="plugin-desc" className="text-xs font-semibold text-[#3e3446]">
+                        {isZh ? "简短描述" : "Description"}
+                      </Label>
+                      <Input
+                        id="plugin-desc"
+                        type="text"
+                        value={editDesc}
+                        onChange={(e) => setEditDesc(e.target.value)}
+                        className="h-8 text-xs"
                       />
                     </div>
                   </div>
-                )}
+
+                  <div className="space-y-1.5">
+                    <Label htmlFor="plugin-md" className="text-xs font-semibold text-[#3e3446]">
+                      plugin.md（
+                      {isZh ? "插件能力说明、所需 API Keys 与 AI 契约" : "Plugin Spec & AI Contract"}
+                      ）
+                    </Label>
+                    <Textarea
+                      id="plugin-md"
+                      rows={16}
+                      value={editMd}
+                      onChange={(e) => setEditMd(e.target.value)}
+                      className="bg-[#faf9fc] p-3 font-mono text-xs leading-relaxed focus:bg-white"
+                    />
+                  </div>
+                </TabsContent>
 
                 {/* Tab 2: Python / TS 脚本与运行环境 */}
-                {tab === "code" && (
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center gap-4 rounded-md border border-[#e6e4ec] bg-[#faf9fc] px-3.5 py-2.5 text-xs">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-[#3e3446]">
-                          {isZh ? "运行环境" : "Runtime"}:
-                        </span>
-                        <select
-                          value={editRuntime}
-                          onChange={(e) => setEditRuntime(e.target.value as PluginRuntime)}
-                          className="rounded border border-[#d9d5e3] bg-white px-2 py-1 text-xs font-medium outline-none focus:border-[#2563eb]"
-                        >
-                          <option value="python">Python (main.py)</option>
-                          <option value="typescript">TypeScript / Node 22 (main.ts)</option>
-                        </select>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-[#3e3446]">
-                          {isZh ? "超时(秒)" : "Timeout(s)"}:
-                        </span>
-                        <input
-                          type="number"
-                          min={3}
-                          max={120}
-                          value={editTimeout}
-                          onChange={(e) => setEditTimeout(Math.max(3, Number(e.target.value) || 30))}
-                          className="w-20 rounded border border-[#d9d5e3] bg-white px-2 py-1 text-xs outline-none focus:border-[#2563eb]"
-                        />
-                      </div>
-
-                      <label className="ml-auto inline-flex cursor-pointer items-center gap-1.5 font-medium text-[#3e3446]">
-                        <input
-                          type="checkbox"
-                          checked={editEnabled}
-                          onChange={(e) => setEditEnabled(e.target.checked)}
-                          className="h-3.5 w-3.5 rounded border-[#cfcadd] text-[#2563eb]"
-                        />
-                        {isZh ? "启用插件" : "Enabled"}
-                      </label>
+                <TabsContent value="code" className="mt-0 space-y-3">
+                  <div className="flex flex-wrap items-center gap-4 rounded-md border border-border bg-[#faf9fc] px-3.5 py-2.5 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-[#3e3446]">
+                        {isZh ? "运行环境" : "Runtime"}:
+                      </span>
+                      <Select
+                        value={editRuntime}
+                        onValueChange={(v) => setEditRuntime(v as PluginRuntime)}
+                      >
+                        <SelectTrigger className="h-8 w-[220px] text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="python">Python (main.py)</SelectItem>
+                          <SelectItem value="typescript">TypeScript / Node 22 (main.ts)</SelectItem>
+                        </SelectContent>
+                      </Select>
                     </div>
 
-                    <div>
-                      <div className="mb-1 flex items-center justify-between text-xs">
-                        <span className="font-mono font-semibold text-[#3e3446]">
-                          {editRuntime === "python" ? "main.py" : "main.ts"}
-                        </span>
-                        <span className="text-[11px] text-[#8b829c]">
-                          {isZh
-                            ? "通过环境变量读取 API Keys 与 PLUGIN_INPUT_JSON，stdout 输出 JSON"
-                            : "Read API Keys & PLUGIN_INPUT_JSON from env; print JSON to stdout"}
-                        </span>
-                      </div>
-                      <textarea
-                        rows={18}
-                        value={editCode}
-                        onChange={(e) => setEditCode(e.target.value)}
-                        spellCheck={false}
-                        className="w-full rounded-md border border-[#d9d5e3] bg-[#faf9fc] p-3 font-mono text-xs leading-relaxed text-[#1d1729] outline-none focus:border-[#2563eb] focus:bg-white"
+                    <div className="flex items-center gap-2">
+                      <Label htmlFor="plugin-timeout" className="text-xs font-semibold text-[#3e3446]">
+                        {isZh ? "超时(秒)" : "Timeout(s)"}:
+                      </Label>
+                      <Input
+                        id="plugin-timeout"
+                        type="number"
+                        min={3}
+                        max={120}
+                        value={editTimeout}
+                        onChange={(e) =>
+                          setEditTimeout(Math.max(3, Number(e.target.value) || 30))
+                        }
+                        className="h-8 w-20 text-xs"
                       />
                     </div>
+
+                    <label className="ml-auto inline-flex cursor-pointer items-center gap-1.5 font-medium text-[#3e3446]">
+                      <Switch checked={editEnabled} onCheckedChange={setEditEnabled} />
+                      {isZh ? "启用插件" : "Enabled"}
+                    </label>
                   </div>
-                )}
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-mono font-semibold text-[#3e3446]">
+                        {editRuntime === "python" ? "main.py" : "main.ts"}
+                      </span>
+                      <span className="text-[11px] text-[#8b829c]">
+                        {isZh
+                          ? "通过环境变量读取 API Keys 与 PLUGIN_INPUT_JSON，stdout 输出 JSON"
+                          : "Read API Keys & PLUGIN_INPUT_JSON from env; print JSON to stdout"}
+                      </span>
+                    </div>
+                    <Textarea
+                      rows={18}
+                      value={editCode}
+                      onChange={(e) => setEditCode(e.target.value)}
+                      spellCheck={false}
+                      className="bg-[#faf9fc] p-3 font-mono text-xs leading-relaxed focus:bg-white"
+                    />
+                  </div>
+                </TabsContent>
 
                 {/* Tab 3: 插件专属环境变量管理 */}
-                {tab === "keys" && (
-                  <div className="space-y-4">
-                    <div className="rounded-md border border-[#bfdbfe] bg-[#eff6ff] px-3.5 py-2.5 text-xs text-[#1e40af]">
-                      {isZh
-                        ? "在这里管理该插件运行时的专属环境变量（如 API_KEY、BASE_URL 等）。勾选「敏感密文」将自动脱敏展示；执行脚本时仅注入当前插件的变量，绝不泄露主系统密钥。"
-                        : "Manage isolated environment variables for this plugin (API_KEY, BASE_URL, etc.). Mark sensitive values as Secret to mask them in the UI."}
+                <TabsContent value="keys" className="mt-0 space-y-4">
+                  <div className="rounded-md border border-[#bfdbfe] bg-[#eff6ff] px-3.5 py-2.5 text-xs text-[#1e40af]">
+                    {isZh
+                      ? "在这里管理该插件运行时的专属环境变量（如 API_KEY、BASE_URL 等）。勾选「敏感密文」将自动脱敏展示；执行脚本时仅注入当前插件的变量，绝不泄露主系统密钥。"
+                      : "Manage isolated environment variables for this plugin (API_KEY, BASE_URL, etc.). Mark sensitive values as Secret to mask them in the UI."}
+                  </div>
+
+                  <form
+                    onSubmit={handleAddSecret}
+                    className="space-y-2.5 rounded-md border border-border bg-[#faf9fc] p-3.5"
+                  >
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                      <Input
+                        type="text"
+                        required
+                        value={secretKey}
+                        onChange={(e) => setSecretKey(e.target.value)}
+                        placeholder="ENV_NAME (e.g. TARGET_API_KEY)"
+                        className="h-8 font-mono text-xs sm:col-span-4"
+                      />
+                      <Input
+                        type={secretIsSensitive ? "password" : "text"}
+                        required
+                        value={secretVal}
+                        onChange={(e) => setSecretVal(e.target.value)}
+                        placeholder={isZh ? "变量值" : "Value"}
+                        className="h-8 text-xs sm:col-span-5"
+                      />
+                      <Input
+                        type="text"
+                        value={secretDesc}
+                        onChange={(e) => setSecretDesc(e.target.value)}
+                        placeholder={isZh ? "备注(可选)" : "Note (optional)"}
+                        className="h-8 text-xs sm:col-span-3"
+                      />
                     </div>
+                    <div className="flex items-center justify-between">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#4b4259]">
+                        <Switch
+                          checked={secretIsSensitive}
+                          onCheckedChange={setSecretIsSensitive}
+                        />
+                        {isZh
+                          ? "敏感密文（界面脱敏显示，适合 API Key / Token）"
+                          : "Secret (mask value in UI)"}
+                      </label>
+                      <Button type="submit" size="sm" disabled={savingSecret} className="h-7 px-3 text-xs">
+                        {savingSecret ? "..." : isZh ? "保存环境变量" : "Save Env Var"}
+                      </Button>
+                    </div>
+                  </form>
 
-                    <form
-                      onSubmit={handleAddSecret}
-                      className="space-y-2.5 rounded-md border border-[#e6e4ec] bg-[#faf9fc] p-3.5"
-                    >
-                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
-                        <input
-                          type="text"
-                          required
-                          value={secretKey}
-                          onChange={(e) => setSecretKey(e.target.value)}
-                          placeholder="ENV_NAME (e.g. TARGET_API_KEY)"
-                          className="rounded-md border border-[#d9d5e3] bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#2563eb] sm:col-span-4"
-                        />
-                        <input
-                          type={secretIsSensitive ? "password" : "text"}
-                          required
-                          value={secretVal}
-                          onChange={(e) => setSecretVal(e.target.value)}
-                          placeholder={isZh ? "变量值" : "Value"}
-                          className="rounded-md border border-[#d9d5e3] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#2563eb] sm:col-span-5"
-                        />
-                        <input
-                          type="text"
-                          value={secretDesc}
-                          onChange={(e) => setSecretDesc(e.target.value)}
-                          placeholder={isZh ? "备注(可选)" : "Note (optional)"}
-                          className="rounded-md border border-[#d9d5e3] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#2563eb] sm:col-span-3"
-                        />
+                  <Card className="overflow-hidden">
+                    {selected.secrets.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-[#8b829c]">
+                        {isZh ? "该插件暂未配置环境变量" : "No environment variables configured"}
                       </div>
-                      <div className="flex items-center justify-between">
-                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#4b4259]">
-                          <input
-                            type="checkbox"
-                            checked={secretIsSensitive}
-                            onChange={(e) => setSecretIsSensitive(e.target.checked)}
-                            className="h-3.5 w-3.5 rounded border-[#cfcadd] text-[#2563eb]"
-                          />
-                          {isZh ? "敏感密文（界面脱敏显示，适合 API Key / Token）" : "Secret (mask value in UI)"}
-                        </label>
-                        <button
-                          type="submit"
-                          disabled={savingSecret}
-                          className="rounded-md bg-[#2563eb] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
-                        >
-                          {savingSecret ? "..." : isZh ? "保存环境变量" : "Save Env Var"}
-                        </button>
-                      </div>
-                    </form>
-
-                    <div className="overflow-hidden rounded-md border border-[#e2dfec]">
-                      {selected.secrets.length === 0 ? (
-                        <div className="py-8 text-center text-xs text-[#8b829c]">
-                          {isZh ? "该插件暂未配置环境变量" : "No environment variables configured"}
-                        </div>
-                      ) : (
-                        <div className="divide-y divide-[#efedf5]">
+                    ) : (
+                      <Table>
+                        <TableHeader>
+                          <TableRow className="bg-[#faf9fc] hover:bg-[#faf9fc]">
+                            <TableHead className="text-[11px]">
+                              {isZh ? "变量名" : "Name"}
+                            </TableHead>
+                            <TableHead className="text-[11px]">
+                              {isZh ? "值" : "Value"}
+                            </TableHead>
+                            <TableHead className="w-12" />
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
                           {selected.secrets.map((sec) => (
-                            <div
-                              key={sec.id}
-                              className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
-                            >
-                              <div className="min-w-0">
+                            <TableRow key={sec.id} className="text-xs">
+                              <TableCell>
                                 <div className="flex items-center gap-2">
                                   <span className="font-mono font-semibold text-[#1d1729]">
                                     {sec.key_name}
                                   </span>
-                                  <span
+                                  <Badge
+                                    variant={sec.is_secret ? "warning" : "secondary"}
                                     className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                                       sec.is_secret
-                                        ? "bg-amber-50 text-amber-700"
+                                        ? ""
                                         : "bg-[#eff6ff] text-[#1e40af]"
                                     }`}
                                   >
-                                    {sec.is_secret ? (isZh ? "密文" : "Secret") : isZh ? "明文" : "Plain"}
-                                  </span>
+                                    {sec.is_secret
+                                      ? isZh
+                                        ? "密文"
+                                        : "Secret"
+                                      : isZh
+                                        ? "明文"
+                                        : "Plain"}
+                                  </Badge>
                                 </div>
                                 {sec.description && (
-                                  <div className="text-[11px] text-[#6e6580]">{sec.description}</div>
+                                  <div className="text-[11px] text-[#6e6580]">
+                                    {sec.description}
+                                  </div>
                                 )}
-                              </div>
-                              <div className="flex items-center gap-3">
-                                <code className="max-w-[240px] truncate rounded bg-[#f4f2f8] px-2 py-0.5 font-mono text-[11px] text-[#4b4259]">
+                              </TableCell>
+                              <TableCell>
+                                <code className="inline-block max-w-[240px] truncate rounded bg-[#f4f2f8] px-2 py-0.5 align-middle font-mono text-[11px] text-[#4b4259]">
                                   {sec.masked_value}
                                 </code>
-                                <button
-                                  type="button"
+                              </TableCell>
+                              <TableCell className="text-right">
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
                                   onClick={() => void handleDeleteSecret(sec.key_name)}
-                                  className="rounded p-1 text-[#9c94ad] hover:bg-rose-50 hover:text-rose-600"
+                                  className="h-7 w-7 text-[#9c94ad] hover:bg-rose-50 hover:text-rose-600"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </div>
-                            </div>
+                                </Button>
+                              </TableCell>
+                            </TableRow>
                           ))}
+                        </TableBody>
+                      </Table>
+                    )}
+                  </Card>
+                </TabsContent>
+
+                {/* Tab 4: 沙箱在线试跑 */}
+                <TabsContent value="test" className="mt-0 space-y-3.5">
+                  <div className="space-y-1.5">
+                    <div className="mb-1 flex items-center justify-between text-xs">
+                      <Label htmlFor="plugin-test-input" className="font-semibold text-[#3e3446]">
+                        PLUGIN_INPUT_JSON（{isZh ? "可选测试入参" : "Optional Test Input"}）
+                      </Label>
+                      <Button
+                        size="sm"
+                        disabled={runningTest}
+                        onClick={() => void handleRunTest()}
+                        className="h-7 px-3 text-xs"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        {runningTest
+                          ? isZh
+                            ? "运行中..."
+                            : "Running..."
+                          : isZh
+                            ? `运行 ${selected.runtime === "python" ? "Python" : "TypeScript"} 插件`
+                            : `Run ${selected.runtime === "python" ? "Python" : "TypeScript"} Plugin`}
+                      </Button>
+                    </div>
+                    <Textarea
+                      id="plugin-test-input"
+                      rows={4}
+                      value={testInputJson}
+                      onChange={(e) => setTestInputJson(e.target.value)}
+                      spellCheck={false}
+                      className="bg-[#faf9fc] p-2.5 font-mono text-xs focus:bg-white"
+                    />
+                  </div>
+
+                  {testResult && (
+                    <div className="space-y-3 rounded-md border border-border bg-[#faf9fc] p-3.5 text-xs">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <Badge
+                          variant={testResult.ok ? "success" : "outline"}
+                          className={
+                            testResult.ok
+                              ? "text-[11px] font-bold"
+                              : "border-transparent bg-rose-100 text-[11px] font-bold text-rose-800"
+                          }
+                        >
+                          {testResult.ok ? "SUCCESS" : "FAILED"} (exit {testResult.exit_code})
+                        </Badge>
+                        <span className="font-mono text-[#6e6580]">
+                          {testResult.duration_ms} ms
+                        </span>
+                        <span className="font-mono uppercase text-[#6e6580]">
+                          {testResult.runtime}
+                        </span>
+                      </div>
+
+                      {testResult.parsed_json && (
+                        <div>
+                          <div className="mb-1 text-[11px] font-semibold text-[#1e40af]">
+                            Parsed JSON Output
+                          </div>
+                          <pre className="overflow-x-auto rounded border border-[#bfdbfe] bg-white p-2.5 font-mono text-[11px] text-[#1d1729]">
+                            {JSON.stringify(testResult.parsed_json, null, 2)}
+                          </pre>
+                        </div>
+                      )}
+
+                      {testResult.stdout && (
+                        <div>
+                          <div className="mb-1 text-[11px] font-semibold text-[#4b4259]">STDOUT</div>
+                          <pre className="max-h-48 overflow-auto rounded border border-border bg-white p-2.5 font-mono text-[11px] text-[#1d1729]">
+                            {testResult.stdout}
+                          </pre>
+                        </div>
+                      )}
+
+                      {testResult.stderr && (
+                        <div>
+                          <div className="mb-1 text-[11px] font-semibold text-rose-700">STDERR</div>
+                          <pre className="max-h-48 overflow-auto rounded border border-rose-200 bg-rose-50 p-2.5 font-mono text-[11px] text-rose-800">
+                            {testResult.stderr}
+                          </pre>
                         </div>
                       )}
                     </div>
-                  </div>
-                )}
-
-                {/* Tab 4: 沙箱在线试跑 */}
-                {tab === "test" && (
-                  <div className="space-y-3.5">
-                    <div>
-                      <div className="mb-1 flex items-center justify-between text-xs">
-                        <span className="font-semibold text-[#3e3446]">
-                          PLUGIN_INPUT_JSON（{isZh ? "可选测试入参" : "Optional Test Input"}）
-                        </span>
-                        <button
-                          type="button"
-                          disabled={runningTest}
-                          onClick={() => void handleRunTest()}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-[#2563eb] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
-                        >
-                          <Play className="h-3.5 w-3.5" />
-                          {runningTest
-                            ? isZh
-                              ? "运行中..."
-                              : "Running..."
-                            : isZh
-                              ? `运行 ${selected.runtime === "python" ? "Python" : "TypeScript"} 插件`
-                              : `Run ${selected.runtime === "python" ? "Python" : "TypeScript"} Plugin`}
-                        </button>
-                      </div>
-                      <textarea
-                        rows={4}
-                        value={testInputJson}
-                        onChange={(e) => setTestInputJson(e.target.value)}
-                        spellCheck={false}
-                        className="w-full rounded-md border border-[#d9d5e3] bg-[#faf9fc] p-2.5 font-mono text-xs outline-none focus:border-[#2563eb] focus:bg-white"
-                      />
-                    </div>
-
-                    {testResult && (
-                      <div className="space-y-3 rounded-md border border-[#e2dfec] bg-[#faf9fc] p-3.5 text-xs">
-                        <div className="flex flex-wrap items-center gap-3">
-                          <span
-                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                              testResult.ok
-                                ? "bg-emerald-100 text-emerald-800"
-                                : "bg-rose-100 text-rose-800"
-                            }`}
-                          >
-                            {testResult.ok ? "SUCCESS" : "FAILED"} (exit {testResult.exit_code})
-                          </span>
-                          <span className="font-mono text-[#6e6580]">
-                            {testResult.duration_ms} ms
-                          </span>
-                          <span className="font-mono uppercase text-[#6e6580]">
-                            {testResult.runtime}
-                          </span>
-                        </div>
-
-                        {testResult.parsed_json && (
-                          <div>
-                            <div className="mb-1 text-[11px] font-semibold text-[#1e40af]">
-                              Parsed JSON Output
-                            </div>
-                            <pre className="overflow-x-auto rounded border border-[#bfdbfe] bg-white p-2.5 font-mono text-[11px] text-[#1d1729]">
-                              {JSON.stringify(testResult.parsed_json, null, 2)}
-                            </pre>
-                          </div>
-                        )}
-
-                        {testResult.stdout && (
-                          <div>
-                            <div className="mb-1 text-[11px] font-semibold text-[#4b4259]">STDOUT</div>
-                            <pre className="max-h-48 overflow-auto rounded border border-[#e2dfec] bg-white p-2.5 font-mono text-[11px] text-[#1d1729]">
-                              {testResult.stdout}
-                            </pre>
-                          </div>
-                        )}
-
-                        {testResult.stderr && (
-                          <div>
-                            <div className="mb-1 text-[11px] font-semibold text-rose-700">STDERR</div>
-                            <pre className="max-h-48 overflow-auto rounded border border-rose-200 bg-rose-50 p-2.5 font-mono text-[11px] text-rose-800">
-                              {testResult.stderr}
-                            </pre>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
+                  )}
+                </TabsContent>
               </div>
-            </>
+            </Tabs>
           )}
-        </div>
+        </Card>
       </div>
 
       {/* 新建插件弹窗 */}
-      {showCreate && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1d1729]/30 p-4"
-          onClick={() => setShowCreate(false)}
-        >
-          <form
-            onSubmit={handleCreate}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md space-y-4 rounded-xl border border-[#e2dfec] bg-white p-5 shadow-xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-[#1d1729]">
+      <Dialog open={showCreate} onOpenChange={setShowCreate}>
+        <DialogContent className="max-w-md bg-white">
+          <form onSubmit={handleCreate} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle className="text-sm font-bold text-[#1d1729]">
                 {isZh ? "新建自定义插件" : "New Custom Plugin"}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowCreate(false)}
-                className="rounded p-1 text-[#6e6580] hover:bg-[#f4f2f8]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+              </DialogTitle>
+            </DialogHeader>
 
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-[#3e3446]">
+            <div className="space-y-1.5">
+              <Label htmlFor="new-plugin-name" className="text-xs font-semibold text-[#3e3446]">
                 {isZh ? "插件名称" : "Plugin Name"}
-              </label>
-              <input
+              </Label>
+              <Input
+                id="new-plugin-name"
                 type="text"
                 required
                 autoFocus
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder={isZh ? "例如：Prometheus 告警查询插件" : "e.g. Prometheus Alert Probe"}
-                className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs outline-none focus:border-[#2563eb]"
+                className="h-9 text-xs"
               />
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-[#3e3446]">
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold text-[#3e3446]">
                 {isZh ? "脚本语言与运行环境" : "Script Runtime"}
-              </label>
-              <select
+              </Label>
+              <Select
                 value={newRuntime}
-                onChange={(e) => setNewRuntime(e.target.value as PluginRuntime)}
-                className="w-full rounded-md border border-[#d9d5e3] bg-white px-3 py-2 text-xs outline-none focus:border-[#2563eb]"
+                onValueChange={(v) => setNewRuntime(v as PluginRuntime)}
               >
-                <option value="python">Python (main.py)</option>
-                <option value="typescript">TypeScript / Node 22 (main.ts)</option>
-              </select>
+                <SelectTrigger className="h-9 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="python">Python (main.py)</SelectItem>
+                  <SelectItem value="typescript">TypeScript / Node 22 (main.ts)</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-[#3e3446]">
+            <div className="space-y-1.5">
+              <Label htmlFor="new-plugin-desc" className="text-xs font-semibold text-[#3e3446]">
                 {isZh ? "功能描述（可选）" : "Description (optional)"}
-              </label>
-              <input
+              </Label>
+              <Input
+                id="new-plugin-desc"
                 type="text"
                 value={newDesc}
                 onChange={(e) => setNewDesc(e.target.value)}
-                placeholder={isZh ? "自动生成 plugin.md 与模板脚本" : "Auto-generates plugin.md and starter script"}
-                className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs outline-none focus:border-[#2563eb]"
+                placeholder={
+                  isZh
+                    ? "自动生成 plugin.md 与模板脚本"
+                    : "Auto-generates plugin.md and starter script"
+                }
+                className="h-9 text-xs"
               />
             </div>
 
-            <div className="flex justify-end gap-2">
-              <button
+            <DialogFooter>
+              <Button
                 type="button"
+                variant="outline"
+                size="sm"
                 onClick={() => setShowCreate(false)}
-                className="rounded-md border border-[#d9d5e3] bg-white px-3 py-1.5 text-xs font-medium text-[#3e3446]"
               >
                 {isZh ? "取消" : "Cancel"}
-              </button>
-              <button
-                type="submit"
-                disabled={creating}
-                className="rounded-md bg-[#2563eb] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
-              >
-                {creating ? (isZh ? "创建中..." : "Creating...") : isZh ? "创建插件" : "Create Plugin"}
-              </button>
-            </div>
+              </Button>
+              <Button type="submit" size="sm" disabled={creating}>
+                {creating
+                  ? isZh
+                    ? "创建中..."
+                    : "Creating..."
+                  : isZh
+                    ? "创建插件"
+                    : "Create Plugin"}
+              </Button>
+            </DialogFooter>
           </form>
-        </div>
-      )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

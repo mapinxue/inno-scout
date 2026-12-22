@@ -1,5 +1,5 @@
-import { PatrolDashboard } from "./components/PatrolDashboard";
+import { redirect } from "next/navigation";
 
 export default function HomePage() {
-  return <PatrolDashboard />;
+  redirect("/projects");
 }
