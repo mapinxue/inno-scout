@@ -237,6 +237,26 @@ npm install
 npm run docs:dev
 ```
 
+## 部署（脚本 / pipeline）
+
+`scripts/deploy.sh` 封装了完整的远程部署流程，本地或任何 CI pipeline 都可以直接调用：
+
+```bash
+# 构建镜像 → docker save → 上传服务器 → 备份旧版本与 DB → 切换代码 → docker load → up -d → 健康检查
+DEPLOY_HOST=10.234.8.77 SSH_KEY=~/.ssh/id_ed25519 ./scripts/deploy.sh
+# 本地临时用（需要 sshpass）
+DEPLOY_HOST=10.234.8.77 SSH_PASS=xxx SUDO_PASS=xxx ./scripts/deploy.sh
+```
+
+流程：
+
+1. 构建机执行 `docker compose build scout web` → `docker save` 两个镜像 → `git archive HEAD` 打包当前提交（服务器无需访问镜像仓库、也无需在服务器上 build）；
+2. SSH/SCP 上传代码包、镜像 tar 与 `scripts/deploy-remote.sh`；
+3. 服务器端（`deploy-remote.sh`）：解包到 `<dir>.next-<commit>` → 带入服务器本地 `.env` / `config/targets.yaml` / `docker-compose.yml`（均不入库）→ 备份 SQLite（共享卷内 `scout_state.db`）→ 原子切换目录（旧版保留为 `<dir>.prev-<old>-<ts>`）→ `docker load` → `docker compose up -d`；
+4. 健康检查：`http://localhost:3010/login` 期望 200、`/api/sandbox/queue` 未登录期望 401。
+
+常用环境变量：`DEPLOY_HOST`（必需）、`DEPLOY_USER`、`DEPLOY_PORT`、`DEPLOY_PATH`、`SSH_KEY` / `SSH_PASS`、`SUDO_PASS`、`SANDBOX_VOLUME`、`SKIP_BUILD=1`、`SKIP_VERIFY=1`（详见脚本头部注释）。
+
 ## 项目结构
 
 ```text
