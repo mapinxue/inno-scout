@@ -12,9 +12,23 @@ def create_cli_engine(
     *,
     model: str = "",
     timeout_seconds: float = 600.0,
+    base_url: str = "",
+    api_key: str = "",
+    wire_api: str = "responses",
 ) -> CodexEngine | ClaudeCodeEngine:
     if kind == EngineKind.CODEX.value:
-        return CodexEngine(model=model, timeout_seconds=timeout_seconds)
+        return CodexEngine(
+            model=model,
+            timeout_seconds=timeout_seconds,
+            base_url=base_url,
+            api_key=api_key,
+            wire_api=wire_api,
+        )
     if kind == EngineKind.CLAUDE_CODE.value:
-        return ClaudeCodeEngine(model=model, timeout_seconds=timeout_seconds)
+        return ClaudeCodeEngine(
+            model=model,
+            timeout_seconds=timeout_seconds,
+            base_url=base_url,
+            auth_token=api_key,
+        )
     raise ValueError(f"unsupported CLI engine kind: {kind}")

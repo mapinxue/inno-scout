@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -170,14 +171,34 @@ def deterministic_markdown(
 class KnowledgeExtractor:
     """把上传的原始材料（Word / PDF / 纯文本）提取并蒸馏为 AI-Ready Markdown。"""
 
-    def __init__(self, settings: AppSettings, *, mock_ai: bool = False) -> None:
+    def __init__(
+        self,
+        settings: AppSettings,
+        *,
+        mock_ai: bool = False,
+        settings_provider: Callable[[], AppSettings] | None = None,
+    ) -> None:
         self.settings = settings
-        self.mock_ai = (
-            mock_ai
-            or bool(getattr(settings, "mock_ai", False))
-            or not bool(settings.llm_api_key.strip())
-        )
+        self.mock_ai = mock_ai
+        self._settings_provider = settings_provider
         self._agent: Any = None
+        self._agent_key: tuple[str, str, str, float] | None = None
+
+    def _effective_settings(self) -> AppSettings:
+        if self._settings_provider is not None:
+            try:
+                return self._settings_provider()
+            except Exception:  # noqa: BLE001 - 动态解析失败时回退到初始配置
+                return self.settings
+        return self.settings
+
+    def _is_mock(self, settings: AppSettings | None = None) -> bool:
+        current = settings or self._effective_settings()
+        return (
+            self.mock_ai
+            or bool(getattr(current, "mock_ai", False))
+            or not bool(current.llm_api_key.strip())
+        )
 
     # --- raw text extraction ---
 
@@ -238,22 +259,35 @@ class KnowledgeExtractor:
     # --- AI distillation ---
 
     def _get_agent(self) -> Any:
-        if self._agent is None:
-            from pydantic_ai import Agent
+        settings = self._effective_settings()
+        signature = (
+            settings.llm_api_key.strip(),
+            settings.llm_base_url.strip(),
+            settings.llm_model.strip(),
+            float(settings.llm_timeout_seconds),
+        )
+        if self._agent is not None and (
+            self._agent_key is None or self._agent_key == signature
+        ):
+            # 外部注入（测试）或配置未变化时复用已有 Agent
+            return self._agent
 
-            chat_model = build_chat_model(
-                api_key=self.settings.llm_api_key,
-                base_url=self.settings.llm_base_url,
-                model=self.settings.llm_model,
-                timeout_seconds=self.settings.llm_timeout_seconds,
-            )
-            self._agent = Agent(
-                model=chat_model,
-                output_type=str,
-                instructions=KNOWLEDGE_SYSTEM_PROMPT,
-                retries=1,
-                model_settings={"temperature": 0.2},
-            )
+        from pydantic_ai import Agent
+
+        chat_model = build_chat_model(
+            api_key=settings.llm_api_key,
+            base_url=settings.llm_base_url,
+            model=settings.llm_model,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
+        self._agent = Agent(
+            model=chat_model,
+            output_type=str,
+            instructions=KNOWLEDGE_SYSTEM_PROMPT,
+            retries=1,
+            model_settings={"temperature": 0.2},
+        )
+        self._agent_key = signature
         return self._agent
 
     async def _ai_distill(
@@ -326,7 +360,7 @@ class KnowledgeExtractor:
         slug = _slugify_filename(filename, hint)
         title = _default_title(filename, hint)
 
-        if use_ai and not self.mock_ai:
+        if use_ai and not self._is_mock():
             try:
                 raw_md = await self._ai_distill(
                     text,
@@ -353,7 +387,7 @@ class KnowledgeExtractor:
         filename: str = "",
     ) -> str:
         """用 AI 重新蒸馏已有 Markdown 笔记；无 AI 或失败时返回原文。"""
-        if self.mock_ai:
+        if self._is_mock():
             return existing_md
         meta, body = split_frontmatter(existing_md)
         source_text = body.strip() or existing_md.strip()

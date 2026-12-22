@@ -134,11 +134,25 @@ class CodexEngine:
         sandbox: str = "read-only",
         timeout_seconds: float = 600.0,
         use_output_schema: bool = False,
+        base_url: str = "",
+        api_key: str = "",
+        wire_api: str = "responses",
     ) -> None:
         self.model = model.strip()
         self.sandbox = sandbox
         self.timeout_seconds = timeout_seconds
         self.use_output_schema = use_output_schema
+        self.base_url = base_url.strip()
+        self.api_key = api_key.strip()
+        self.wire_api = (wire_api or "responses").strip() or "responses"
+
+    def build_extra_env(self) -> dict[str, str]:
+        extra: dict[str, str] = {}
+        if self.api_key:
+            extra["OPENAI_API_KEY"] = self.api_key
+        if self.base_url:
+            extra["OPENAI_BASE_URL"] = self.base_url
+        return extra
 
     def resolve_binary(self) -> str | None:
         return shutil.which("codex")
@@ -162,6 +176,19 @@ class CodexEngine:
             "-C",
             str(workdir),
         ]
+        if self.base_url:
+            cmd += [
+                "-c",
+                "model_provider=inno_custom",
+                "-c",
+                "model_providers.inno_custom.name=inno_custom",
+                "-c",
+                f"model_providers.inno_custom.base_url={self.base_url}",
+                "-c",
+                "model_providers.inno_custom.env_key=OPENAI_API_KEY",
+                "-c",
+                f"model_providers.inno_custom.wire_api={self.wire_api or 'responses'}",
+            ]
         if self.use_output_schema:
             cmd += ["--output-schema", str(schema_path)]
         cmd += ["-o", str(last_message_path)]
@@ -205,7 +232,12 @@ class CodexEngine:
             last_message_path=last_message_path,
             prompt=effective_prompt,
         )
-        res = await run_cli_process(cmd, cwd=workdir, timeout_seconds=effective_timeout)
+        res = await run_cli_process(
+            cmd,
+            cwd=workdir,
+            extra_env=self.build_extra_env(),
+            timeout_seconds=effective_timeout,
+        )
 
         events, thread_id, final_message, usage, model = parse_codex_jsonl(res.stdout)
         completed = any(e.get("type") == "turn.completed" for e in events)

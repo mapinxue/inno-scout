@@ -17,6 +17,7 @@ import {
   Radio,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   User,
   Users,
 } from "lucide-react";
@@ -49,6 +50,7 @@ const RAIL_ITEMS: RailItem[] = [
   { href: "/knowledge", labelEn: "Knowledge", labelZh: "知识", icon: BookOpen },
   { href: "/runners", labelEn: "Runners", labelZh: "节点", icon: Cpu },
   { href: "/plugins", labelEn: "Plugins", labelZh: "插件", icon: Puzzle },
+  { href: "/settings", labelEn: "Models", labelZh: "模型", icon: Sparkles },
   { href: "/users", labelEn: "Users", labelZh: "用户", icon: Users, adminOnly: true },
 ];
 
@@ -95,6 +97,7 @@ function AppShellInner({ user, initialProjects, children }: AppShellProps) {
   const avatarLetter = username.slice(0, 1).toUpperCase();
 
   const isKnowledge = pathname === "/knowledge" || pathname.startsWith("/knowledge/");
+  const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
   const projectMatch = /^\/projects\/(\d+)/.exec(pathname);
   const activeProjectId = projectMatch ? Number(projectMatch[1]) : null;
   const activeProject = useMemo(
@@ -114,6 +117,7 @@ function AppShellInner({ user, initialProjects, children }: AppShellProps) {
     if (pathname.startsWith("/knowledge")) return isZh ? "知识" : "Knowledge";
     if (pathname.startsWith("/runners")) return isZh ? "节点" : "Runners";
     if (pathname.startsWith("/plugins")) return isZh ? "插件" : "Plugins";
+    if (pathname.startsWith("/settings")) return isZh ? "模型配置" : "Model Settings";
     if (pathname.startsWith("/users")) return isZh ? "用户" : "Users";
     if (activeProject) return activeProject.name;
     return isZh ? "项目" : "Projects";
@@ -122,12 +126,13 @@ function AppShellInner({ user, initialProjects, children }: AppShellProps) {
   const sidebarTitle = useMemo(() => {
     if (pathname.startsWith("/runners")) return isZh ? "执行节点" : "Runners";
     if (pathname.startsWith("/plugins")) return isZh ? "插件管理" : "Plugins";
+    if (pathname.startsWith("/settings")) return isZh ? "模型配置" : "Model Settings";
     if (pathname.startsWith("/users")) return isZh ? "用户管理" : "Users";
     if (activeProject) return activeProject.name;
     return isZh ? "项目管理" : "Projects";
   }, [pathname, isZh, activeProject]);
 
-  const showSidebar = sidebarOpen && !isKnowledge;
+  const showSidebar = sidebarOpen && !isKnowledge && !isSettings;
 
   const handleLogout = async () => {
     await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
@@ -174,6 +179,18 @@ function AppShellInner({ user, initialProjects, children }: AppShellProps) {
         </div>
 
         <div className="flex w-full flex-col items-center gap-1.5 px-1">
+          <Link
+            href="/settings"
+            className={cn(
+              "grid h-8 w-8 place-items-center rounded-md transition",
+              isSettings
+                ? "bg-primary/10 text-primary"
+                : "text-slate-500 hover:bg-slate-100 hover:text-slate-900",
+            )}
+            title={isZh ? "模型配置" : "Model Settings"}
+          >
+            <Settings className="h-[17px] w-[17px]" strokeWidth={1.9} />
+          </Link>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button
@@ -317,7 +334,7 @@ function AppShellInner({ user, initialProjects, children }: AppShellProps) {
       <div className="flex min-w-0 flex-1 flex-col bg-white">
         <header className="flex h-[44px] shrink-0 items-center justify-between border-b border-border bg-white px-4">
           <div className="flex items-center gap-2">
-            {!showSidebar && !isKnowledge && (
+            {!showSidebar && !isKnowledge && !isSettings && (
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}

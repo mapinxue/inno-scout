@@ -4,17 +4,24 @@ import asyncio
 import base64
 import binascii
 import hmac
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from inno_scout.ai import (
+    ModelConfig,
+    ModelConfigStore,
+    ModelConfigUpdate,
+)
 from inno_scout.analyzer import BaseAnalyzer, MockAnalyzer, OpenAIAnalyzer
 from inno_scout.auth import AuthError, AuthService, UserInfo
 from inno_scout.collectors import DEFAULT_COLLECTORS
@@ -221,6 +228,13 @@ class ResetPasswordRequest(BaseModel):
     new_password: str
 
 
+class ModelTestRequest(BaseModel):
+    target: Literal["openai", "anthropic"]
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+
+
 def _build_notifiers_from_config(
     notif: NotificationConfig,
     fallback_settings: AppSettings,
@@ -243,7 +257,7 @@ def _build_notifiers(settings: AppSettings) -> list[BaseNotifier]:
 
 
 def _build_analyzer(settings: AppSettings, mock_ai: bool) -> BaseAnalyzer:
-    if mock_ai:
+    if mock_ai or not settings.llm_api_key.strip():
         return MockAnalyzer()
     return OpenAIAnalyzer(
         api_key=settings.llm_api_key,
@@ -251,6 +265,109 @@ def _build_analyzer(settings: AppSettings, mock_ai: bool) -> BaseAnalyzer:
         model=settings.llm_model,
         timeout_seconds=settings.llm_timeout_seconds,
     )
+
+
+class _DynamicAnalyzer(BaseAnalyzer):
+    """每次分析时按最新统一模型配置构建实际分析器（UI 保存后零重启生效）。"""
+
+    def __init__(self, settings_provider: Any, *, mock_ai: bool = False) -> None:
+        self._settings_provider = settings_provider
+        self._mock_ai = mock_ai
+
+    @property
+    def name(self) -> str:
+        settings = self._settings_provider()
+        if self._mock_ai or not settings.llm_api_key.strip():
+            return MockAnalyzer.name
+        return f"pydantic-ai:{settings.llm_model}"
+
+    async def analyze(
+        self,
+        patrol_name: str,
+        observations: list[Observation],
+        *,
+        extra_context: str = "",
+    ) -> Any:
+        settings = self._settings_provider()
+        analyzer = _build_analyzer(
+            settings,
+            mock_ai=self._mock_ai or not bool(settings.llm_api_key.strip()),
+        )
+        return await analyzer.analyze(
+            patrol_name,
+            observations,
+            extra_context=extra_context,
+        )
+
+
+async def _probe_model_endpoint(
+    req: ModelTestRequest,
+    cfg: ModelConfig,
+) -> dict[str, Any]:
+    """对 OpenAI / Anthropic 兼容端点发起最小请求验证连通性。"""
+    target = req.target
+    if target == "openai":
+        base_url = (req.base_url.strip() or cfg.openai_base_url).rstrip("/")
+        api_key = req.api_key.strip() or cfg.openai_api_key
+        model = req.model.strip() or cfg.openai_model
+        url = f"{base_url}/chat/completions"
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 8,
+        }
+    else:
+        base_url = (req.base_url.strip() or cfg.anthropic_base_url).rstrip("/")
+        api_key = req.api_key.strip() or cfg.effective_anthropic_token
+        model = req.model.strip() or cfg.effective_anthropic_model
+        url = f"{base_url}/messages" if base_url.endswith("/v1") else f"{base_url}/v1/messages"
+        headers = {
+            "Content-Type": "application/json",
+            "anthropic-version": "2023-06-01",
+        }
+        if api_key:
+            headers["x-api-key"] = api_key
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = {
+            "model": model,
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "ping"}],
+        }
+
+    if not base_url:
+        return {
+            "ok": False,
+            "target": target,
+            "status_code": 0,
+            "latency_ms": 0,
+            "model": model,
+            "message": "未配置 Base URL",
+        }
+
+    t0 = time.perf_counter()
+    ok = False
+    status_code = 0
+    message = ""
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+        status_code = resp.status_code
+        ok = 200 <= status_code < 300
+        message = "连接成功" if ok else f"HTTP {status_code}: {resp.text[:300]}"
+    except Exception as exc:  # noqa: BLE001 - 连接测试失败以结果对象返回
+        message = str(exc)[:300]
+    latency_ms = round((time.perf_counter() - t0) * 1000)
+    return {
+        "ok": ok,
+        "target": target,
+        "status_code": status_code,
+        "latency_ms": latency_ms,
+        "model": model,
+        "message": message,
+    }
 
 
 @dataclass
@@ -267,6 +384,7 @@ class ServerRuntime:
     project_store: ProjectStore
     runner_store: RunnerStore
     plugin_store: PluginStore
+    model_config_store: ModelConfigStore
     sandbox_executor: ProjectSandboxExecutor
     sandbox_scheduler: ProjectSandboxScheduler
     knowledge_store: KnowledgeStore
@@ -537,7 +655,12 @@ def create_app(
     settings: AppSettings | None = None,
 ) -> FastAPI:
     app_settings = settings or AppSettings()
-    analyzer = _build_analyzer(app_settings, mock_ai=mock_ai)
+    model_config_store = ModelConfigStore(app_settings.state_db_path)
+
+    def effective_settings() -> AppSettings:
+        return model_config_store.apply_to_settings(app_settings)
+
+    analyzer = _DynamicAnalyzer(effective_settings, mock_ai=mock_ai)
     state_store = StateStore(app_settings.state_db_path)
     auth_service = AuthService(
         app_settings.state_db_path,
@@ -552,10 +675,18 @@ def create_app(
         app_settings.state_db_path,
         master_secret=app_settings.internal_api_token or app_settings.admin_password,
     )
-    planner = ProjectPlanner(app_settings, mock_ai=mock_ai)
+    planner = ProjectPlanner(
+        app_settings,
+        mock_ai=mock_ai,
+        settings_provider=effective_settings,
+    )
     notifiers = _build_notifiers(app_settings)
     knowledge_store = KnowledgeStore(app_settings.state_db_path.parent / "knowledge")
-    knowledge_extractor = KnowledgeExtractor(app_settings, mock_ai=mock_ai)
+    knowledge_extractor = KnowledgeExtractor(
+        app_settings,
+        mock_ai=mock_ai,
+        settings_provider=effective_settings,
+    )
     sandbox_executor = ProjectSandboxExecutor(
         app_settings,
         mock_ai=mock_ai,
@@ -583,6 +714,7 @@ def create_app(
         project_store=project_store,
         runner_store=runner_store,
         plugin_store=plugin_store,
+        model_config_store=model_config_store,
         sandbox_executor=sandbox_executor,
         sandbox_scheduler=sandbox_scheduler,
         knowledge_store=knowledge_store,
@@ -824,12 +956,34 @@ def create_app(
 
     # === Engines & Sandbox Queue Endpoints ===
 
+    @app.get("/api/settings/model")
+    async def api_get_model_config(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        return model_config_store.to_public(
+            model_config_store.resolve(app_settings)
+        ).model_dump(mode="json")
+
+    @app.put("/api/settings/model")
+    async def api_update_model_config(
+        req: ModelConfigUpdate,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        return model_config_store.save(req, app_settings).model_dump(mode="json")
+
+    @app.post("/api/settings/model/test")
+    async def api_test_model_config(
+        req: ModelTestRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        cfg = model_config_store.resolve(app_settings)
+        return await _probe_model_endpoint(req, cfg)
+
     @app.get("/api/engines")
     async def api_engines(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        current = effective_settings()
         builtin_detail = (
             "本地规则分析器（MOCK_AI=true 或未配置 LLM_API_KEY）"
-            if runtime.mock_ai or not runtime.settings.llm_api_key.strip()
-            else f"PydanticAI 巡查分析器（{runtime.settings.llm_model}）"
+            if runtime.mock_ai or not current.llm_api_key.strip()
+            else f"PydanticAI 巡查分析器（{current.llm_model}）"
         )
         engines: list[dict[str, Any]] = [
             {

@@ -47,12 +47,14 @@ async def run_cli_process(
     *,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
+    extra_env: dict[str, str] | None = None,
     timeout_seconds: float = 600.0,
     stdin_text: str | None = None,
 ) -> CliProcessResult:
     """无头运行 CLI 子进程。
 
     - stdin 默认接 DEVNULL（codex exec / claude -p 在 stdin 是管道时会等待 EOF）；
+    - extra_env 在 os.environ / env 之上合并覆盖（用于注入模型网关凭据）；
     - 超时后强制终止整个进程树，不允许 CLI 自身退避重试拖死调用方。
     """
     t0 = time.perf_counter()
@@ -62,11 +64,17 @@ async def run_cli_process(
     else:
         kwargs["start_new_session"] = True
 
+    subprocess_env: dict[str, str] | None = env
+    if extra_env:
+        base_env = dict(env) if env is not None else dict(os.environ)
+        base_env.update({k: v for k, v in extra_env.items() if v is not None})
+        subprocess_env = base_env
+
     stdin = asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=cwd,
-        env=env,
+        env=subprocess_env,
         stdin=stdin,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

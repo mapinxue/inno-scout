@@ -1552,7 +1552,7 @@ export function KnowledgeView({ initialTree }: KnowledgeViewProps = {}) {
                     className="mt-4 h-8 text-[11.5px] font-semibold [&_svg]:size-3.5"
                   >
                     <Upload />
-                    {isZh ? "上传提取第一篇笔记" : "Upload & extract first note"}
+                    {isZh ? "上传文件" : "Upload file"}
                   </Button>
                 </>
               )}

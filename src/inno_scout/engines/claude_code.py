@@ -68,9 +68,18 @@ class ClaudeCodeEngine:
 
     kind = EngineKind.CLAUDE_CODE
 
-    def __init__(self, *, model: str = "", timeout_seconds: float = 600.0) -> None:
+    def __init__(
+        self,
+        *,
+        model: str = "",
+        timeout_seconds: float = 600.0,
+        base_url: str = "",
+        auth_token: str = "",
+    ) -> None:
         self.model = model.strip()
         self.timeout_seconds = timeout_seconds
+        self.base_url = base_url.strip()
+        self.auth_token = auth_token.strip()
 
     def resolve_binary(self) -> str | None:
         return shutil.which("claude")
@@ -86,6 +95,22 @@ class ClaudeCodeEngine:
         if not env.get("ANTHROPIC_API_KEY") and env.get("ANTHROPIC_AUTH_TOKEN"):
             env["ANTHROPIC_API_KEY"] = env["ANTHROPIC_AUTH_TOKEN"]
         return env
+
+    def build_extra_env(self) -> dict[str, str]:
+        """UI 统一模型配置注入：网关 / 凭据 / 模型（含子代理默认模型）。"""
+        extra: dict[str, str] = {}
+        if self.base_url:
+            extra["ANTHROPIC_BASE_URL"] = self.base_url
+        if self.auth_token:
+            extra["ANTHROPIC_AUTH_TOKEN"] = self.auth_token
+            extra["ANTHROPIC_API_KEY"] = self.auth_token
+        if self.model:
+            extra["ANTHROPIC_MODEL"] = self.model
+            extra["ANTHROPIC_DEFAULT_OPUS_MODEL"] = self.model
+            extra["ANTHROPIC_DEFAULT_SONNET_MODEL"] = self.model
+            extra["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = self.model
+            extra["CLAUDE_CODE_SUBAGENT_MODEL"] = self.model
+        return extra
 
     def build_command(self, *, prompt: str, output_schema: dict[str, Any]) -> list[str]:
         binary = self.resolve_binary() or "claude"
@@ -127,6 +152,7 @@ class ClaudeCodeEngine:
             cmd,
             cwd=workdir,
             env=self.build_env(),
+            extra_env=self.build_extra_env(),
             timeout_seconds=effective_timeout,
         )
 

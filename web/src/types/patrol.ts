@@ -243,6 +243,30 @@ export interface PluginExecutionResult {
   runtime: PluginRuntime;
 }
 
+export interface EngineEffectivePreview {
+  base_url: string;
+  model: string;
+  configured: boolean;
+  wire_api?: string;
+}
+
+export interface ModelConfigPublic {
+  openai_base_url: string;
+  openai_model: string;
+  codex_wire_api: "responses" | "chat";
+  has_openai_api_key: boolean;
+  masked_openai_api_key: string;
+  anthropic_base_url: string;
+  anthropic_model: string;
+  reuse_openai_key_for_anthropic: boolean;
+  has_anthropic_auth_token: boolean;
+  masked_anthropic_auth_token: string;
+  effective_builtin: EngineEffectivePreview;
+  effective_codex: EngineEffectivePreview;
+  effective_claude_code: EngineEffectivePreview;
+  updated_at: string;
+}
+
 export type UserRole = "admin" | "member" | "viewer";
 
 export interface ManagedUser {

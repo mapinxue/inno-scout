@@ -14,6 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from inno_scout.ai import ModelConfig, ModelConfigStore
 from inno_scout.analyzer import BaseAnalyzer, MockAnalyzer, OpenAIAnalyzer
 from inno_scout.collectors import DEFAULT_COLLECTORS
 from inno_scout.config import AppSettings, PatrolConfig
@@ -165,13 +166,25 @@ async def _run_cli_engine(
     observations: list[Observation],
     engine: str,
     name: str,
+    model_cfg: ModelConfig,
 ) -> PatrolReport:
     schema = PatrolReport.model_json_schema()
     model = _cli_model(settings, engine)
+    if engine == "codex":
+        base_url = model_cfg.openai_base_url
+        api_key = model_cfg.openai_api_key
+        wire_api = model_cfg.codex_wire_api
+    else:
+        base_url = model_cfg.anthropic_base_url
+        api_key = model_cfg.effective_anthropic_token
+        wire_api = "responses"
     cli_engine = create_cli_engine(
         engine,
         model=model,
         timeout_seconds=settings.engine_timeout_seconds,
+        base_url=base_url,
+        api_key=api_key,
+        wire_api=wire_api,
     )
     with tempfile.TemporaryDirectory(prefix=f"inno-scout-project-{req.project_id}-") as tmp:
         workdir = Path(tmp)
@@ -225,13 +238,18 @@ async def execute_project_analysis(
     if engine not in VALID_RUNTIME_ENGINES:
         raise ValueError(f"未知的执行引擎: {engine}")
 
+    # 统一模型配置（SQLite，含加密密钥）：动态叠加到 settings，进程内与沙箱一致生效
+    model_store = ModelConfigStore(settings.state_db_path)
+    model_cfg = model_store.resolve(settings)
+    effective_settings = model_store.apply_to_settings(settings, model_cfg)
+
     if req.observations is not None:
         observations = [Observation.model_validate(item) for item in req.observations]
     else:
         observations = await _collect_observations(config)
 
     if engine == "builtin" or mock_ai:
-        analyzer = _build_builtin_analyzer(settings, mock_ai=mock_ai)
+        analyzer = _build_builtin_analyzer(effective_settings, mock_ai=mock_ai)
         report = await analyzer.analyze(name, observations, extra_context=req.knowledge_context)
         if engine != "builtin":
             report = report.model_copy(
@@ -246,9 +264,11 @@ async def execute_project_analysis(
         return report
 
     try:
-        return await _run_cli_engine(settings, req, observations, engine, name)
+        return await _run_cli_engine(
+            effective_settings, req, observations, engine, name, model_cfg
+        )
     except Exception as exc:  # noqa: BLE001 - CLI 失败时优雅降级到内置分析器
-        fallback = _build_builtin_analyzer(settings, mock_ai=mock_ai)
+        fallback = _build_builtin_analyzer(effective_settings, mock_ai=mock_ai)
         report = await fallback.analyze(
             name, observations, extra_context=req.knowledge_context
         )
@@ -273,12 +293,17 @@ def run_project_sandbox_job(
     """
     request_path = Path(request_path)
     result_path = Path(result_path)
-    Path(data_root)  # 保留参数：容器内共享数据根目录（挂载卷挂载点）
+    data_path = Path(data_root)
     try:
         request = ProjectSandboxRequest.model_validate(
             json.loads(request_path.read_text(encoding="utf-8"))
         )
         settings = AppSettings()
+        # 容器内共享卷 /app/data 上即存在控制面的 scout_state.db（含统一模型配置）
+        if not settings.state_db_path.exists():
+            settings = settings.model_copy(
+                update={"state_db_path": data_path / "scout_state.db"}
+            )
         report = asyncio.run(
             execute_project_analysis(settings, request, mock_ai=settings.mock_ai)
         )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
@@ -204,33 +205,63 @@ def _knowledge_block(knowledge_context: str) -> str:
 class ProjectPlanner:
     """基于 PydanticAI Agent 的信息索取与巡查行程定制器（含本地规则兜底）。"""
 
-    def __init__(self, settings: AppSettings, *, mock_ai: bool = False) -> None:
+    def __init__(
+        self,
+        settings: AppSettings,
+        *,
+        mock_ai: bool = False,
+        settings_provider: Callable[[], AppSettings] | None = None,
+    ) -> None:
         self.settings = settings
-        self.mock_ai = mock_ai or not bool(settings.llm_api_key.strip())
-        if self.mock_ai:
-            self._intake_agent: Agent[None, _IntakePayload] | None = None
-            self._plan_agent: Agent[None, _PlanPayload] | None = None
-        else:
-            chat_model = build_chat_model(
-                api_key=settings.llm_api_key,
-                base_url=settings.llm_base_url,
-                model=settings.llm_model,
-                timeout_seconds=settings.llm_timeout_seconds,
-            )
-            self._intake_agent = Agent(
-                model=chat_model,
-                output_type=_IntakePayload,
-                instructions=INTAKE_SYSTEM_PROMPT,
-                retries=2,
-                model_settings={"temperature": 0.2},
-            )
-            self._plan_agent = Agent(
-                model=chat_model,
-                output_type=_PlanPayload,
-                instructions=PLAN_SYSTEM_PROMPT,
-                retries=2,
-                model_settings={"temperature": 0.2},
-            )
+        self.mock_ai = mock_ai
+        self._settings_provider = settings_provider
+        self._intake_agent: Agent[None, _IntakePayload] | None = None
+        self._plan_agent: Agent[None, _PlanPayload] | None = None
+        self._agents_key: tuple[str, str, str, float] | None = None
+
+    def _effective_settings(self) -> AppSettings:
+        if self._settings_provider is not None:
+            try:
+                return self._settings_provider()
+            except Exception:  # noqa: BLE001 - 动态解析失败时回退到初始配置
+                return self.settings
+        return self.settings
+
+    def _get_agents(self) -> tuple[Agent[None, _IntakePayload] | None, Agent[None, _PlanPayload] | None]:
+        """每次调用按最新统一模型配置构建 / 复用 Agent（UI 保存后零重启生效）。"""
+        settings = self._effective_settings()
+        if self.mock_ai or not bool(settings.llm_api_key.strip()):
+            return None, None
+        signature = (
+            settings.llm_api_key.strip(),
+            settings.llm_base_url.strip(),
+            settings.llm_model.strip(),
+            float(settings.llm_timeout_seconds),
+        )
+        if self._agents_key == signature and self._intake_agent is not None:
+            return self._intake_agent, self._plan_agent
+        chat_model = build_chat_model(
+            api_key=settings.llm_api_key,
+            base_url=settings.llm_base_url,
+            model=settings.llm_model,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
+        self._intake_agent = Agent(
+            model=chat_model,
+            output_type=_IntakePayload,
+            instructions=INTAKE_SYSTEM_PROMPT,
+            retries=2,
+            model_settings={"temperature": 0.2},
+        )
+        self._plan_agent = Agent(
+            model=chat_model,
+            output_type=_PlanPayload,
+            instructions=PLAN_SYSTEM_PROMPT,
+            retries=2,
+            model_settings={"temperature": 0.2},
+        )
+        self._agents_key = signature
+        return self._intake_agent, self._plan_agent
 
     async def generate_intake_questions(
         self,
@@ -240,12 +271,13 @@ class ProjectPlanner:
         knowledge_context: str = "",
     ) -> list[IntakeField]:
         fallback = _default_ops_questions(goal)
-        if self._intake_agent is None:
+        intake_agent, _ = self._get_agents()
+        if intake_agent is None:
             return fallback
 
         user_prompt = f"项目名称：{project.name}\nAgent 角色：{project.role}\n项目目标：{goal}{_knowledge_block(knowledge_context)}"
         try:
-            result = await self._intake_agent.run(user_prompt)
+            result = await intake_agent.run(user_prompt)
             parsed = list(result.output.questions)
             keys = {q.key for q in parsed}
             if "services" not in keys:
@@ -301,7 +333,8 @@ class ProjectPlanner:
             patrol_config=patrol_config,
         )
 
-        if self._plan_agent is None:
+        _, plan_agent = self._get_agents()
+        if plan_agent is None:
             return default_plan
 
         user_prompt = (
@@ -311,7 +344,7 @@ class ProjectPlanner:
             f"{_knowledge_block(knowledge_context)}"
         )
         try:
-            result = await self._plan_agent.run(user_prompt)
+            result = await plan_agent.run(user_prompt)
             payload = result.output
             return ProjectPlan(
                 summary=payload.summary or default_plan.summary,
