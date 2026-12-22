@@ -67,7 +67,9 @@ RUN ln -sf /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin
 # 创建非 root 运行用户与持久化目录
 # libreoffice-writer-nogui：无头 LibreOffice Writer，把旧版 .doc / RTF 无损转换为 .docx 再交给 MarkItDown
 # antiword：约 1MB 的轻量兜底，LibreOffice 转换失败时解析旧版 Word 97-2003 (.doc)
-RUN apt-get update && \
+# apt 源切国内镜像（清华），避免国内网络直连 deb.debian.org 失败
+RUN sed -i 's|http://deb.debian.org|http://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && \
     apt-get install -y --no-install-recommends libreoffice-writer-nogui antiword && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --system scout && \
