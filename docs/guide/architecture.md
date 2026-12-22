@@ -1,6 +1,6 @@
 # 系统架构与 PydanticAI
 
-`inno-scout` 采用 **控制面（Control Plane）+ 执行面（Target Runner）+ 插件沙箱（Plugins）+ 合同审查（Contract Review）** 的分层架构。
+`inno-scout` 采用 **控制面（Control Plane）+ 统一 Project 模型（Projects）+ 多引擎沙箱队列（Sandbox Queue）+ 执行面（Target Runner）+ 插件（Plugins）** 的分层架构。知识挂载、执行引擎选择与沙箱排队全部统一在 **Projects** 中，不再有独立的知识库实体或合同审查模块。
 
 ## 整体拓扑
 
@@ -14,26 +14,25 @@ inno-scout-web (Next.js 15 App Router, :3000)
    ▼  (Docker 内部网络，8080 绝不对外暴露)
 inno-scout Control Plane (FastAPI + Multi-Project Scheduler, :8080)
    ├── AuthService       (PBKDF2-SHA256 + TOTP 2FA + SQLite Sessions)
-   ├── ProjectStore      (多项目生命周期 + 行程配置 + 通知配置)
+   ├── ProjectStore      (多项目生命周期 + 行程配置 + 通知配置 + runtime_engine + knowledge_mounts)
    ├── ProjectPlanner    (PydanticAI Intake / Plan Agents)
    ├── OpenAIAnalyzer    (PydanticAI Patrol Agent + Tool Calling)
    ├── RunnerStore       (远程 Target Runner 注册表与任务派发队列)
    ├── PluginStore       (plugin.md + 加密环境变量 + Python/TS 沙箱)
    ├── KnowledgeStore    (<data_dir>/knowledge 纯文件夹 + .md 笔记 + 挂载解析 resolve_mounts)
    ├── KnowledgeExtractor (docx/pdf/文本提取 + PydanticAI 蒸馏 + 确定性兜底)
-   ├── ContractStore     (contract_reviews / contract_audit_log + .data/contracts 制品)
-   ├── ContractReviewService (解析 → Runtime → 确定性锚点校验 → 报告/Word 批注 → 回调)
-   ├── ReviewScheduler   (FIFO 队列 + X 个沙箱槽位，CONTRACT_MAX_CONCURRENT，默认 2)
-   ├── Contract Runtimes (BuiltinContractRuntime / ExternalCliContractRuntime + engines/ CLI 适配)
+   ├── ProjectSandboxScheduler (FIFO 队列 + X 个沙箱槽位，SANDBOX_MAX_CONCURRENT，默认 2)
+   ├── ProjectSandboxExecutor  (docker 一次性沙箱容器 / process 进程内执行)
+   ├── Engines           (builtin PydanticAI / codex CLI / claude_code CLI + probe)
    ├── StateStore        (SQLite 巡查历史 + 指纹冷却去重)
    └── Notifiers         (飞书交互卡片 / 通用 JSON Webhook)
             ▲
             │ ① docker.sock + 共享 scout_data 卷：每任务一次性沙箱容器
-            │    （inno-scout contract-sandbox --request ... --result ...）
-            │ ② Docker 不可用（CONTRACT_SANDBOX_MODE=process/auto 兜底）→ 进程内 compute_review()
+            │    （inno-scout project-sandbox --request ... --result ... --data-root /app/data）
+            │ ② Docker 不可用（SANDBOX_MODE=process/auto 兜底）→ 进程内 execute_project_analysis()
             │
    ┌────────┴──────────┐
-   │ Sandbox Container │ (CONTRACT_SANDBOX_MODE=auto|docker，最多 X 个并发)
+   │ Sandbox Container │ (SANDBOX_MODE=auto|docker，最多 X 个并发，槽位 sandbox-1..X)
    └───────────────────┘
             ▲
             │ HTTPS 单向出网 (Heartbeat / Poll Tasks / Report Observations)
@@ -57,30 +56,32 @@ inno-scout Control Plane (FastAPI + Multi-Project Scheduler, :8080)
 ## 多项目无人值守调度
 
 控制面后台循环每 15 秒扫描 SQLite 中 `status = 'active'` 且到达 `next_run_at` 的项目：
-- 若项目未绑定远程 Runner（`runner_id = NULL`）：控制面本地并发采集并直接执行 PydanticAI 研判；
+
+- 若项目未绑定远程 Runner（`runner_id = NULL`）：控制面本地并发采集观测，然后为项目构造 `ProjectSandboxRequest`，入队 `ProjectSandboxScheduler`，在空闲槽位上按 `runtime_engine` 执行研判；
 - 若项目绑定了远程 Runner：控制面向 `runner_tasks` 入队任务，待内网 Runner 拉取执行并上报 `Observation[]` 后，由控制面完成 AI 研判、SQLite 入库与告警分发。
 
 ## 知识管理（Obsidian 风格 Markdown 知识库）
 
-知识管理模块位于 `src/inno_scout/knowledge/`，API 挂在 `/api/knowledge/*`，为项目巡查与合同审查提供可挂载的企业知识：
+知识管理模块位于 `src/inno_scout/knowledge/`，API 挂在 `/api/knowledge/*`，为 **Projects** 提供可挂载的企业知识（所有知识挂载都在项目内完成，没有独立的知识库实体）：
 
 - **`KnowledgeStore`**（`knowledge/store.py`）：以 `<data_dir>/knowledge/`（`STATE_DB_PATH` 同级的 `knowledge/` 目录）为根，直接维护纯文件夹树 + `.md` 笔记，不引入“知识库”实体或数据库表；元数据保存在 YAML frontmatter（`title` / `summary` / `tags` / `source_filename` / `ai_extracted` / `updated_at`）。所有路径经过严格相对路径守卫并采用原子写入。
 - **`KnowledgeExtractor`**（`knowledge/extractor.py`）：提取 `.docx` / `.pdf` / 文本材料，优先通过 PydanticAI Agent 蒸馏为结构化 Markdown；`MOCK_AI=true`、未配置 `LLM_API_KEY`、显式 `use_ai=false` 或模型失败时回退到 `deterministic_markdown()`，已有笔记也可通过 `refine_markdown()` 做 AI 再蒸馏。
-- **挂载注入**：项目与合同审查都通过 `knowledge_mounts`（文件夹递归或单个 `.md`）引用笔记，`resolve_mounts()` 按挂载顺序去重、跳过缺失路径，并按默认 24000 字符预算生成 `### [Knowledge: path]` 上下文块：
-  - 巡查项目：注入 `ProjectPlanner` 的 Intake / Plan Agents，以及 `OpenAIAnalyzer` 研判（经 `PatrolRunner` 的 `extra_context`）；
-  - 合同审查：注入 `BuiltinContractRuntime` 的分诊/专家/仲裁 prompt，以及 `ExternalCliContractRuntime` 的沙箱工作区 `KNOWLEDGE.md` 与 Codex 内联 prompt，沙箱任务请求同样携带已解析的 `knowledge_context`。
+- **挂载注入**：项目通过 `ProjectRecord.knowledge_mounts`（例如 `ops/servers`、`sops`、`templates` 文件夹递归或单个 `.md`）引用笔记，`resolve_mounts()` 按挂载顺序去重、跳过缺失路径，并按默认 24000 字符预算生成 `### [Knowledge: path]` 上下文块：
+  - 巡查规划：注入 `ProjectPlanner` 的 Intake / Plan Agents；
+  - 巡查研判：作为 `knowledge_context` 注入 `ProjectSandboxRequest`，`builtin` 引擎传给 `OpenAIAnalyzer` 的 `extra_context`（经 `PatrolRunner`），`codex` / `claude_code` 引擎写入沙箱工作区 `KNOWLEDGE.md` 并追加到 Codex 内联 prompt。
 
 完整说明见 [知识管理（Obsidian 风格 Markdown 知识库）](./knowledge.md)。
 
-## 合同审查智能体（Contract Review）
+## 多引擎与有界并发沙箱队列
 
-合同审查是控制面内的独立模块，入口位于 Web 控制台左侧「合同审查」，API 挂在 `/api/contracts/*`：
+项目巡查的执行引擎与沙箱队列统一在 `src/inno_scout/projects/sandbox.py` 与 `src/inno_scout/engines/` 中实现：
 
-- **确定性解析与锚点**（`src/inno_scout/contracts/parser.py`、`anchors.py`）：`.docx` / `.pdf` / 文本被解析为段落锚点（`P-xxx`）、表格（`T-xxx`）、章节树（`C-xxx`）与术语定义；所有风险条目必须通过 `paragraph_id + exact_quote` 锚点校验，未通过的候选进入 `rejected_risks`。
-- **可插拔 Runtime**（`contracts/runtime/`）：
-  - `builtin`（默认）：`BuiltinContractRuntime`，PydanticAI 分诊 → 3 个专家 Agent 并行（工具：`search_clauses` / `read_clause` / `cross_reference` / `lookup_playbook` / `check_definitions`）→ 仲裁 → 代码锚点校验；无 `LLM_API_KEY` 或 `MOCK_AI=true` 时降级为确定性规则引擎。
-  - `codex` / `claude_code`：`ExternalCliContractRuntime`，经 `src/inno_scout/engines/` 的无头 CLI 适配层（`codex exec --json`、`claude -p --bare`）执行，复用 CLI 自身配置的自定义模型网关。
-- **有界并发沙箱队列**（`contracts/scheduler.py`、`service.py`、`sandbox_job.py`）：`ReviewScheduler` 维护 FIFO 队列与 X 个槽位 worker（`sandbox-1 … sandbox-X`，X = `CONTRACT_MAX_CONCURRENT`，默认 2）；`auto`/`docker` 模式下每个任务通过 `docker.sock` 启动一次性沙箱容器执行 `inno-scout contract-sandbox`，容器挂载共享 `scout_data` 卷读写请求/结果与原件，超时后强制清理；Docker 不可用时退化为进程内 `compute_review()`。
-- **持久化与交付**（`contracts/store.py`、`report.py`）：`contract_reviews` / `contract_audit_log` 两张表 + `.data/contracts/review-XXXX/` 制品目录；交付物包括 `report.md`、`report.json`、`index.json` 与带 Word 批注（comment）的 `annotated.docx`，并支持 `callback_url` 完成回调与 `Bearer CONTRACT_WEBHOOK_TOKEN` 外部触发。
+- **三种引擎**（项目级 `runtime_engine`）：
+  - `builtin`（默认）：PydanticAI 巡查分析器 `OpenAIAnalyzer`；未配置 `LLM_API_KEY` 或 `MOCK_AI=true` 时使用规则分析器 `MockAnalyzer`。
+  - `codex`：无头调用 Codex CLI（`codex exec --json`）。
+  - `claude_code`：无头调用 Claude Code CLI（`claude -p --bare`）。
+  - CLI 引擎失败或 `MOCK_AI=true` 时自动回退到内置分析器。
+- **有界并发 FIFO 队列**：`ProjectSandboxScheduler` 创建 `X = SANDBOX_MAX_CONCURRENT`（默认 2）个槽位 worker（`sandbox-1 … sandbox-X`），按 FIFO 顺序执行项目巡查任务；队列状态可通过 `GET /api/sandbox/queue` 查看，引擎探测通过 `GET /api/engines` 获取。
+- **每任务一次性沙箱容器**：`ProjectSandboxExecutor` 在 `SANDBOX_MODE=auto|docker` 且 Docker 可用时，通过 `docker.sock` 启动一次性容器执行 `inno-scout project-sandbox --request ... --result ... --data-root /app/data`，挂载共享 `scout_data` 卷（`SANDBOX_VOLUME` 留空时自动从 `/proc/self/mountinfo` 探测 `/app/data` 挂载卷），超时后强制清理；Docker 不可用时退化到进程内 `execute_project_analysis()`。
 
-更完整的设计与落地说明见 [合同审查智能体架构设计](./contract-review-architecture.md) 与 [合同审查智能体 v1 实现说明](./contract-review-implementation.md)。
+更完整的设计与配置说明见 [多引擎与沙箱队列](./sandbox-engines.md)。

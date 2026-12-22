@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hmac
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -11,16 +12,14 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from inno_scout.analyzer import BaseAnalyzer, MockAnalyzer, OpenAIAnalyzer
 from inno_scout.auth import AuthError, AuthService, UserInfo
 from inno_scout.collectors import DEFAULT_COLLECTORS
 from inno_scout.config import AppSettings, PatrolConfig, load_patrol_config
-from inno_scout.contracts import ContractStore, default_playbook
-from inno_scout.contracts.scheduler import ReviewScheduler
-from inno_scout.contracts.service import ContractReviewService, decode_base64_content
+from inno_scout.engines import CLI_ENGINE_KINDS, probe_engine
 from inno_scout.knowledge import KnowledgeExtractor, KnowledgeStore
 from inno_scout.models import Observation
 from inno_scout.notifiers import BaseNotifier, FeishuNotifier, WebhookNotifier
@@ -31,10 +30,14 @@ from inno_scout.plugins import (
     probe_runtime_env,
 )
 from inno_scout.projects import (
+    VALID_RUNTIME_ENGINES,
     NotificationConfig,
     ProjectPlan,
     ProjectPlanner,
     ProjectRecord,
+    ProjectSandboxExecutor,
+    ProjectSandboxRequest,
+    ProjectSandboxScheduler,
     ProjectStatus,
     ProjectStore,
 )
@@ -48,25 +51,16 @@ class TriggerPatrolRequest(BaseModel):
     notify_on_ok: bool = False
 
 
-class ContractReviewCreateRequest(BaseModel):
-    title: str = ""
-    filename: str
-    content_base64: str
-    runtime: str = "builtin"
-    project_id: int | None = None
-    callback_url: str = ""
-    knowledge_mounts: list[str] = Field(default_factory=list)
-
-
-class ContractWebhookReviewRequest(BaseModel):
-    title: str = ""
-    filename: str
-    content_base64: str = ""
-    content: str = ""
-    runtime: str = "builtin"
-    project_id: int | None = None
-    callback_url: str = ""
-    knowledge_mounts: list[str] = Field(default_factory=list)
+def _decode_base64_content(content_base64: str) -> bytes:
+    """解码上传内容（支持 data URL 前缀与带空白换行的 base64）。"""
+    raw = (content_base64 or "").strip()
+    if raw.startswith("data:") and "," in raw:
+        raw = raw.split(",", 1)[1]
+    raw = "".join(raw.split())
+    try:
+        return base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("content_base64 不是合法的 base64 内容") from exc
 
 
 class KnowledgeFolderRequest(BaseModel):
@@ -137,12 +131,14 @@ class CreateProjectRequest(BaseModel):
     role: str = "ops_patrol"
     goal: str = ""
     knowledge_mounts: list[str] = Field(default_factory=list)
+    runtime_engine: str = "builtin"
 
 
 class UpdateProjectRequest(BaseModel):
     name: str | None = None
     goal: str | None = None
     knowledge_mounts: list[str] | None = None
+    runtime_engine: str | None = None
 
 
 class IntakeGenerateRequest(BaseModel):
@@ -271,9 +267,8 @@ class ServerRuntime:
     project_store: ProjectStore
     runner_store: RunnerStore
     plugin_store: PluginStore
-    contract_store: ContractStore
-    contract_service: ContractReviewService
-    contract_scheduler: ReviewScheduler
+    sandbox_executor: ProjectSandboxExecutor
+    sandbox_scheduler: ProjectSandboxScheduler
     knowledge_store: KnowledgeStore
     knowledge_extractor: KnowledgeExtractor
     planner: ProjectPlanner
@@ -383,37 +378,32 @@ class ServerRuntime:
             patrol_config = project.plan.patrol_config.model_copy(deep=True)
             patrol_config.patrol_name = project.name
             patrol_config.defaults.cooldown_minutes = project.notification.cooldown_minutes
-
-            notifiers = _build_notifiers_from_config(project.notification, self.settings)
-            project_runner = PatrolRunner(
-                collectors=DEFAULT_COLLECTORS,
-                analyzer=self.analyzer,
-                state_store=self.state_store,
-                notifiers=notifiers,
-            )
             effective_dry_run = self.dry_run if dry_run is None else dry_run
             knowledge_context = self.resolve_knowledge_context(project.knowledge_mounts)
-            outcome = await project_runner.run_once(
-                patrol_config,
-                dry_run=effective_dry_run,
-                notify_on_ok=notify_on_ok,
+            sandbox_request = ProjectSandboxRequest(
                 project_id=project.id,
-                extra_context=knowledge_context,
+                project_name=project.name,
+                goal=project.goal,
+                runtime_engine=project.runtime_engine,
+                patrol_config=patrol_config.model_dump(mode="json"),
+                output_spec=project.plan.output_spec.model_dump(mode="json"),
+                knowledge_context=knowledge_context,
+                dry_run=effective_dry_run,
             )
-            self.project_store.record_execution(
-                project.id,
-                interval_minutes=project.plan.interval_minutes,
-                severity=outcome.report.overall_severity.value,
-                error="; ".join(outcome.notification_errors) if outcome.notification_errors else None,
-            )
-            latest = self.state_store.get_latest_run(project_id=project.id)
-            return {
-                "dispatched": False,
-                "run": latest,
-                "notified_count": len(outcome.notified_findings),
-                "suppressed_count": outcome.suppressed_count,
-                "notification_errors": outcome.notification_errors,
-            }
+
+            async def _sandbox_job(slot: str) -> dict[str, Any]:
+                report = await self.sandbox_executor.execute(sandbox_request, slot=slot)
+                return await self._finalize_project_report(
+                    project,
+                    patrol_config,
+                    report,
+                    dry_run=effective_dry_run,
+                    notify_on_ok=notify_on_ok,
+                )
+
+            future = self.sandbox_scheduler.enqueue(project.id, _sandbox_job)
+            result = await future
+            return result
         except HTTPException:
             raise
         except Exception as exc:
@@ -425,6 +415,59 @@ class ServerRuntime:
             raise
         finally:
             self.running_projects.discard(project.id)
+
+    async def _finalize_project_report(
+        self,
+        project: ProjectRecord,
+        patrol_config: PatrolConfig,
+        report: Any,
+        *,
+        dry_run: bool,
+        notify_on_ok: bool,
+    ) -> dict[str, Any]:
+        """把沙箱产出的 PatrolReport 写入 Run 历史、执行冷却过滤与通知分发。"""
+
+        class _PrecomputedAnalyzer(BaseAnalyzer):
+            name = "sandbox-report"
+
+            async def analyze(
+                self,
+                patrol_name: str,
+                observations: list[Observation],
+                *,
+                extra_context: str = "",
+            ) -> Any:
+                return report
+
+        notifiers = _build_notifiers_from_config(project.notification, self.settings)
+        project_runner = PatrolRunner(
+            collectors=DEFAULT_COLLECTORS,
+            analyzer=_PrecomputedAnalyzer(),
+            state_store=self.state_store,
+            notifiers=notifiers,
+        )
+        outcome = await project_runner.process_observations(
+            patrol_config,
+            [],
+            dry_run=dry_run,
+            notify_on_ok=notify_on_ok,
+            project_id=project.id,
+        )
+        self.project_store.record_execution(
+            project.id,
+            interval_minutes=project.plan.interval_minutes if project.plan else 15,
+            severity=outcome.report.overall_severity.value,
+            error="; ".join(outcome.notification_errors) if outcome.notification_errors else None,
+        )
+        latest = self.state_store.get_latest_run(project_id=project.id)
+        return {
+            "dispatched": False,
+            "run": latest,
+            "notified_count": len(outcome.notified_findings),
+            "suppressed_count": outcome.suppressed_count,
+            "notification_errors": outcome.notification_errors,
+            "runtime_engine": project.runtime_engine,
+        }
 
     async def ingest_runner_report(
         self,
@@ -511,12 +554,15 @@ def create_app(
     )
     planner = ProjectPlanner(app_settings, mock_ai=mock_ai)
     notifiers = _build_notifiers(app_settings)
-    contract_store = ContractStore(app_settings.state_db_path)
-    contract_service = ContractReviewService(app_settings, contract_store, mock_ai=mock_ai)
     knowledge_store = KnowledgeStore(app_settings.state_db_path.parent / "knowledge")
     knowledge_extractor = KnowledgeExtractor(app_settings, mock_ai=mock_ai)
-    contract_scheduler = ReviewScheduler(
-        contract_service, max_concurrency=app_settings.contract_max_concurrent
+    sandbox_executor = ProjectSandboxExecutor(
+        app_settings,
+        mock_ai=mock_ai,
+        data_root=app_settings.state_db_path.parent,
+    )
+    sandbox_scheduler = ProjectSandboxScheduler(
+        sandbox_executor, max_concurrency=app_settings.sandbox_max_concurrent
     )
     runner = PatrolRunner(
         collectors=DEFAULT_COLLECTORS,
@@ -537,9 +583,8 @@ def create_app(
         project_store=project_store,
         runner_store=runner_store,
         plugin_store=plugin_store,
-        contract_store=contract_store,
-        contract_service=contract_service,
-        contract_scheduler=contract_scheduler,
+        sandbox_executor=sandbox_executor,
+        sandbox_scheduler=sandbox_scheduler,
         knowledge_store=knowledge_store,
         knowledge_extractor=knowledge_extractor,
         planner=planner,
@@ -572,8 +617,7 @@ def create_app(
                 except TimeoutError:
                     continue
 
-        runtime.contract_scheduler.start()
-        runtime.contract_scheduler.resume_from_store()
+        runtime.sandbox_scheduler.start()
 
         if enable_scheduler:
             scheduler_task = asyncio.create_task(_multi_project_loop())
@@ -587,7 +631,7 @@ def create_app(
                     await scheduler_task
                 except asyncio.CancelledError:
                     pass
-            await runtime.contract_scheduler.stop()
+            await runtime.sandbox_scheduler.stop()
 
     allowed_origins = [
         origin.strip()
@@ -614,8 +658,7 @@ def create_app(
 
     @app.middleware("http")
     async def verify_internal_token(request: Request, call_next):
-        is_contract_webhook = request.url.path.startswith("/api/contracts/webhook")
-        if internal_token and request.url.path != "/healthz" and not is_contract_webhook:
+        if internal_token and request.url.path != "/healthz":
             provided = request.headers.get("x-internal-token", "")
             if not provided or not hmac.compare_digest(provided, internal_token):
                 return JSONResponse(
@@ -779,6 +822,38 @@ def create_app(
         except AuthError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+    # === Engines & Sandbox Queue Endpoints ===
+
+    @app.get("/api/engines")
+    async def api_engines(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        builtin_detail = (
+            "本地规则分析器（MOCK_AI=true 或未配置 LLM_API_KEY）"
+            if runtime.mock_ai or not runtime.settings.llm_api_key.strip()
+            else f"PydanticAI 巡查分析器（{runtime.settings.llm_model}）"
+        )
+        engines: list[dict[str, Any]] = [
+            {
+                "kind": "builtin",
+                "label": "内置巡查分析器",
+                "available": True,
+                "version": "",
+                "binary": "",
+                "detail": builtin_detail,
+                "default": True,
+            }
+        ]
+        for kind in CLI_ENGINE_KINDS:
+            probe = probe_engine(kind).model_dump(mode="json")
+            probe["label"] = "Codex CLI 引擎" if kind == "codex" else "Claude Code CLI 引擎"
+            probe["default"] = False
+            engines.append(probe)
+        return {"engines": engines}
+
+    @app.get("/api/sandbox/queue")
+    async def api_sandbox_queue(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
+        """沙箱队列状态：并发上限 X、正在执行的槽位、排队中的任务。"""
+        return runtime.sandbox_scheduler.snapshot()
+
     # === Project-Centric Auto-Loop Endpoints ===
 
     def _serialize_project(p: ProjectRecord) -> dict[str, Any]:
@@ -796,6 +871,12 @@ def create_app(
             "mock_ai": runtime.mock_ai,
         }
 
+    def _validate_runtime_engine(engine: str) -> str:
+        clean = (engine or "builtin").strip() or "builtin"
+        if clean not in VALID_RUNTIME_ENGINES:
+            raise HTTPException(status_code=400, detail=f"未知的执行引擎: {engine}")
+        return clean
+
     @app.post("/api/projects")
     async def api_create_project(
         req: CreateProjectRequest,
@@ -803,11 +884,13 @@ def create_app(
     ) -> dict[str, Any]:
         if not req.name.strip():
             raise HTTPException(status_code=400, detail="项目名称不能为空")
+        engine = _validate_runtime_engine(req.runtime_engine)
         created = runtime.project_store.create(
             name=req.name,
             role=req.role,
             goal=req.goal,
             knowledge_mounts=req.knowledge_mounts,
+            runtime_engine=engine,
         )
         return {"project": _serialize_project(created)}
 
@@ -822,11 +905,17 @@ def create_app(
             raise HTTPException(status_code=404, detail="项目不存在")
         if req.name is not None and not req.name.strip():
             raise HTTPException(status_code=400, detail="项目名称不能为空")
+        engine = (
+            _validate_runtime_engine(req.runtime_engine)
+            if req.runtime_engine is not None
+            else None
+        )
         updated = runtime.project_store.update_project(
             project_id,
             name=req.name,
             goal=req.goal,
             knowledge_mounts=req.knowledge_mounts,
+            runtime_engine=engine,
         )
         assert updated is not None
         return {"project": _serialize_project(updated)}
@@ -1355,7 +1444,7 @@ def create_app(
         try:
             raw_bytes: bytes | None = None
             if req.content_base64.strip():
-                raw_bytes = decode_base64_content(req.content_base64)
+                raw_bytes = _decode_base64_content(req.content_base64)
             raw_text: str | None = req.raw_text if req.raw_text != "" else None
             if raw_bytes is None and raw_text is None:
                 raise ValueError("content_base64 与 raw_text 不能同时为空")
@@ -1398,150 +1487,5 @@ def create_app(
     ) -> dict[str, Any]:
         summary = runtime.knowledge_store.resolve_mounts(req.mounts)
         return summary.model_dump(mode="json")
-
-    # === Contract Review Endpoints (合同审查智能体) ===
-
-    @app.get("/api/contracts/runtimes")
-    async def api_contract_runtimes(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
-        return {"runtimes": runtime.contract_service.runtime_catalog()}
-
-    @app.get("/api/contracts/playbook")
-    async def api_contract_playbook(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
-        return {"playbook": default_playbook().model_dump(mode="json")}
-
-    @app.get("/api/contracts/queue")
-    async def api_contract_queue(_: UserInfo = Depends(require_user)) -> dict[str, Any]:
-        """沙箱队列状态：并发上限 X、正在执行的槽位、排队中的任务。"""
-        return {
-            "queue": runtime.contract_scheduler.snapshot(),
-            "sandbox": runtime.contract_service.sandbox_status(),
-        }
-
-    @app.get("/api/contracts/reviews")
-    async def api_list_contract_reviews(
-        limit: int = 50,
-        _: UserInfo = Depends(require_user),
-    ) -> dict[str, Any]:
-        records = runtime.contract_store.list_reviews(limit=limit)
-        return {"reviews": [record.model_dump(mode="json") for record in records]}
-
-    @app.post("/api/contracts/reviews")
-    async def api_create_contract_review(
-        req: ContractReviewCreateRequest,
-        _: UserInfo = Depends(require_user),
-    ) -> dict[str, Any]:
-        try:
-            data = decode_base64_content(req.content_base64)
-            record = runtime.contract_service.create_review(
-                title=req.title,
-                filename=req.filename,
-                data=data,
-                runtime=req.runtime,
-                project_id=req.project_id,
-                callback_url=req.callback_url,
-                knowledge_mounts=req.knowledge_mounts,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        queue_position = runtime.contract_scheduler.enqueue(record.id)
-        return {"review": record.model_dump(mode="json"), "queue_position": queue_position}
-
-    @app.get("/api/contracts/reviews/{review_id}")
-    async def api_get_contract_review(
-        review_id: int,
-        _: UserInfo = Depends(require_user),
-    ) -> dict[str, Any]:
-        record = runtime.contract_store.get_review(review_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail="审查记录不存在")
-        report = runtime.contract_store.get_report(review_id)
-        return {
-            "review": record.model_dump(mode="json"),
-            "report": report.model_dump(mode="json") if report is not None else None,
-            "audit": runtime.contract_store.list_audit(review_id),
-        }
-
-    @app.get("/api/contracts/reviews/{review_id}/report.md")
-    async def api_contract_report_md(
-        review_id: int,
-        _: UserInfo = Depends(require_user),
-    ) -> Response:
-        data = runtime.contract_store.read_artifact(review_id, "report.md")
-        if data is None:
-            raise HTTPException(status_code=404, detail="报告尚未生成或不存在")
-        return Response(content=data.decode("utf-8"), media_type="text/markdown; charset=utf-8")
-
-    @app.get("/api/contracts/reviews/{review_id}/annotated.docx")
-    async def api_contract_annotated_docx(
-        review_id: int,
-        _: UserInfo = Depends(require_user),
-    ) -> Response:
-        data = runtime.contract_store.read_artifact(review_id, "annotated.docx")
-        if data is None:
-            raise HTTPException(status_code=404, detail="该审查没有批注版 Word（仅 .docx 原件支持，且需审查已完成）")
-        return Response(
-            content=data,
-            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            headers={"Content-Disposition": f'attachment; filename="contract-review-{review_id}.docx"'},
-        )
-
-    @app.get("/api/contracts/reviews/{review_id}/annotated.json")
-    async def api_contract_annotated_json(
-        review_id: int,
-        _: UserInfo = Depends(require_user),
-    ) -> dict[str, Any]:
-        """base64 包装（Next.js 代理以文本透传二进制，前端用这个接口下载 docx）。"""
-        data = runtime.contract_store.read_artifact(review_id, "annotated.docx")
-        if data is None:
-            raise HTTPException(status_code=404, detail="该审查没有批注版 Word（仅 .docx 原件支持，且需审查已完成）")
-        return {
-            "filename": f"contract-review-{review_id}.docx",
-            "media_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "content_base64": base64.b64encode(data).decode("ascii"),
-        }
-
-    @app.delete("/api/contracts/reviews/{review_id}")
-    async def api_delete_contract_review(
-        review_id: int,
-        _: UserInfo = Depends(require_user),
-    ) -> dict[str, bool]:
-        deleted = runtime.contract_store.delete_review(review_id)
-        if not deleted:
-            raise HTTPException(status_code=404, detail="审查记录不存在")
-        return {"deleted": True}
-
-    @app.post("/api/contracts/webhook/reviews")
-    async def api_contract_webhook_review(
-        req: ContractWebhookReviewRequest,
-        request: Request,
-    ) -> dict[str, Any]:
-        """外部审批流 / OA / 飞书审批 触发的合同审查入口（Bearer isc_xxx）。"""
-        expected = app_settings.contract_webhook_token.strip()
-        if not expected:
-            raise HTTPException(status_code=403, detail="未配置 CONTRACT_WEBHOOK_TOKEN，外部触发入口未启用")
-        provided = request.headers.get("authorization", "")
-        if not provided or not hmac.compare_digest(provided, f"Bearer {expected}"):
-            raise HTTPException(status_code=401, detail="无效的 Webhook Bearer Token")
-        try:
-            if req.content_base64.strip():
-                data = decode_base64_content(req.content_base64)
-            elif req.content.strip():
-                data = req.content.encode("utf-8")
-            else:
-                raise ValueError("content_base64 或 content 不能为空")
-            record = runtime.contract_service.create_review(
-                title=req.title,
-                filename=req.filename,
-                data=data,
-                runtime=req.runtime,
-                project_id=req.project_id,
-                callback_url=req.callback_url,
-                knowledge_mounts=req.knowledge_mounts,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        queue_position = runtime.contract_scheduler.enqueue(record.id)
-        return {"review": record.model_dump(mode="json"), "queue_position": queue_position}
-
 
     return app

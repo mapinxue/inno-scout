@@ -44,21 +44,17 @@ class AppSettings(BaseSettings):
     totp_issuer: str = "inno-scout"
     log_level: str = "INFO"
 
-    # Contract review (合同审查智能体)
-    contract_webhook_token: str = ""
-    contract_engine_timeout_seconds: float = 600.0
-    contract_codex_model: str = ""
-    contract_claude_model: str = ""
-    contract_max_upload_mb: int = 20
-
-    # 合同审查沙箱排队与并发（X = 最大并发沙箱数）
-    contract_max_concurrent: int = 2
-    contract_sandbox_mode: str = "auto"  # auto | docker | process
-    contract_sandbox_volume: str = ""  # 共享卷名（docker 模式）；留空则自动探测 /app/data 挂载卷
-    contract_sandbox_image: str = ""  # 默认 inno-scout:latest
-    contract_sandbox_memory: str = ""
-    contract_sandbox_cpus: str = ""
-    contract_sandbox_timeout_seconds: float = 900.0
+    # 项目执行引擎与沙箱排队/并发（X = 最大并发沙箱数）
+    engine_timeout_seconds: float = 600.0
+    codex_model: str = ""  # 留空 = 使用 CLI 自身配置
+    claude_model: str = ""  # 留空 = 使用 CLI 自身配置
+    sandbox_max_concurrent: int = 2
+    sandbox_mode: str = "auto"  # auto | docker | process
+    sandbox_volume: str = ""  # 共享卷名（docker 模式）；留空则自动探测 /app/data 挂载卷
+    sandbox_image: str = ""  # 默认 inno-scout:latest
+    sandbox_memory: str = ""
+    sandbox_cpus: str = ""
+    sandbox_timeout_seconds: float = 900.0
 
 
 class HealthCheckConfig(BaseModel):

@@ -290,16 +290,16 @@ def runner(
         asyncio.run(agent.run_forever())
 
 
-@app.command("contract-sandbox")
-def contract_sandbox(
+@app.command("project-sandbox")
+def project_sandbox(
     request: Path = typer.Option(..., "--request", help="沙箱任务请求 JSON 路径（控制面写入）"),
-    result: Path = typer.Option(..., "--result", help="审查结果 JSON 输出路径"),
+    result: Path = typer.Option(..., "--result", help="巡查结果 JSON 输出路径"),
     data_root: Path = typer.Option(
         Path("/app/data"), "--data-root", help="共享数据根目录（沙箱容器内挂载卷的挂载点）"
     ),
 ) -> None:
-    """在独立沙箱容器内执行一次合同审查计算（由控制面 ReviewScheduler 拉起的一次性容器）。"""
-    from inno_scout.contracts.sandbox_job import run_sandbox_job
+    """在独立沙箱容器内执行一次项目巡查分析（由控制面 ProjectSandboxScheduler 拉起的一次性容器）。"""
+    from inno_scout.projects.sandbox import run_project_sandbox_job
 
-    exit_code = run_sandbox_job(request_path=request, result_path=result, data_root=data_root)
+    exit_code = run_project_sandbox_job(request_path=request, result_path=result, data_root=data_root)
     raise typer.Exit(code=exit_code)

@@ -14,12 +14,15 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
+import { EngineSelector } from "./EngineSelector";
 import { KnowledgeMountPicker } from "./KnowledgeMountPicker";
 import type {
+  EngineInfo,
   NotificationConfig,
   ProjectPlan,
   ProjectRecord,
   RunnerRecord,
+  RuntimeEngine,
 } from "@/types/patrol";
 
 interface ProjectWizardProps {
@@ -40,6 +43,12 @@ export function ProjectWizard({ project, runners, onUpdated }: ProjectWizardProp
   const [knowledgeMounts, setKnowledgeMounts] = useState<string[]>(project.knowledge_mounts ?? []);
   const [savingMounts, setSavingMounts] = useState(false);
   const [mountNotice, setMountNotice] = useState<string | null>(null);
+  const [engines, setEngines] = useState<EngineInfo[]>([]);
+  const [runtimeEngine, setRuntimeEngine] = useState<RuntimeEngine>(
+    project.runtime_engine ?? "builtin",
+  );
+  const [savingEngine, setSavingEngine] = useState(false);
+  const [engineNotice, setEngineNotice] = useState<string | null>(null);
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(
     project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1,
   );
@@ -68,7 +77,9 @@ export function ProjectWizard({ project, runners, onUpdated }: ProjectWizardProp
     setNotification(project.notification);
     setRunnerId(project.runner_id ?? null);
     setKnowledgeMounts(project.knowledge_mounts ?? []);
+    setRuntimeEngine(project.runtime_engine ?? "builtin");
     setMountNotice(null);
+    setEngineNotice(null);
     setActiveStep(project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1);
     setErrorMsg(null);
     setNotice(null);
@@ -76,8 +87,50 @@ export function ProjectWizard({ project, runners, onUpdated }: ProjectWizardProp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncKey]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const loadEngines = async () => {
+      try {
+        const res = await fetch("/api/engines", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled) setEngines(data.engines || []);
+      } catch {
+        // 引擎探测失败时保留默认选项
+      }
+    };
+    void loadEngines();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const mountsDirty =
     JSON.stringify(knowledgeMounts) !== JSON.stringify(project.knowledge_mounts ?? []);
+  const engineDirty = runtimeEngine !== (project.runtime_engine ?? "builtin");
+
+  const handleSaveEngine = async () => {
+    setSavingEngine(true);
+    setErrorMsg(null);
+    setEngineNotice(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runtime_engine: runtimeEngine }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const updated: ProjectRecord = data.project;
+      skipSyncKeyRef.current = `${updated.id}:${updated.updated_at}`;
+      onUpdated(updated, false);
+      setEngineNotice(isZh ? "执行引擎已保存。" : "Execution engine saved.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingEngine(false);
+    }
+  };
 
   const handleSaveMounts = async () => {
     setSavingMounts(true);
@@ -691,6 +744,50 @@ export function ProjectWizard({ project, runners, onUpdated }: ProjectWizardProp
             {mountNotice}
           </div>
         )}
+
+        {/* 执行引擎（内置 / Codex CLI / Claude Code CLI） */}
+        <div className="mt-4 border-t border-slate-100 pt-4">
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="text-sm font-bold text-slate-900">
+                {isZh ? "执行引擎" : "Execution Engine"}
+              </div>
+              <p className="mt-0.5 text-[11.5px] text-slate-500">
+                {isZh
+                  ? "选择该项目的 AI 执行引擎：内置分析器，或本机已安装的 Codex / Claude Code CLI。"
+                  : "Choose the AI runtime for this project: built-in analyzer, or a local Codex / Claude Code CLI."}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={savingEngine || !engineDirty}
+              onClick={() => void handleSaveEngine()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#2563eb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {savingEngine
+                ? isZh
+                  ? "保存中..."
+                  : "Saving..."
+                : isZh
+                  ? "保存引擎"
+                  : "Save engine"}
+            </button>
+          </div>
+          <EngineSelector
+            engines={engines}
+            value={runtimeEngine}
+            onChange={setRuntimeEngine}
+            isZh={isZh}
+            hideTitle
+          />
+          {engineNotice && (
+            <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-emerald-700">
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {engineNotice}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

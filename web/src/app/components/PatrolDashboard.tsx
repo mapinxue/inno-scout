@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
 import type { Locale, MessageKey } from "@/i18n/messages";
-import { ContractsView } from "./ContractsView";
+import { EngineSelector, engineLabel } from "./EngineSelector";
 import { KnowledgeMountPicker } from "./KnowledgeMountPicker";
 import { KnowledgeView } from "./KnowledgeView";
 import { PluginsView } from "./PluginsView";
@@ -30,6 +30,7 @@ import { IssueView, RailSection, SentryShell } from "./SentryShell";
 import { UsersView } from "./UsersView";
 import type {
   CheckCategory,
+  EngineInfo,
   Finding,
   ManagedUser,
   Observation,
@@ -38,7 +39,9 @@ import type {
   RunDetail,
   RunSummary,
   RunnerRecord,
+  RuntimeEngine,
   RuntimeEnvStatus,
+  SandboxQueueStatus,
   Severity,
 } from "@/types/patrol";
 
@@ -180,11 +183,14 @@ export function PatrolDashboard() {
   const [runners, setRunners] = useState<RunnerRecord[]>([]);
   const [plugins, setPlugins] = useState<PluginRecord[]>([]);
   const [runtimeEnv, setRuntimeEnv] = useState<RuntimeEnvStatus | null>(null);
+  const [engines, setEngines] = useState<EngineInfo[]>([]);
+  const [sandboxQueue, setSandboxQueue] = useState<SandboxQueueStatus | null>(null);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newProjName, setNewProjName] = useState("");
   const [newProjGoal, setNewProjGoal] = useState("");
   const [newProjMounts, setNewProjMounts] = useState<string[]>([]);
+  const [newProjEngine, setNewProjEngine] = useState<RuntimeEngine>("builtin");
   const [creatingProject, setCreatingProject] = useState(false);
 
   // 当前项目巡查数据
@@ -277,6 +283,12 @@ export function PatrolDashboard() {
         setPlugins(pluginData.plugins || []);
         setRuntimeEnv(pluginData.runtime_env ?? null);
       }
+
+      const queueRes = await fetch("/api/sandbox/queue", { cache: "no-store" });
+      if (queueRes.ok) {
+        const queueData = await queueRes.json();
+        setSandboxQueue(queueData as SandboxQueueStatus);
+      }
     } catch (err) {
       setErrorMsg(
         t("err.connect", { msg: err instanceof Error ? err.message : String(err) }),
@@ -316,6 +328,17 @@ export function PatrolDashboard() {
 
   useEffect(() => {
     void loadProjects();
+    const loadEngines = async () => {
+      try {
+        const res = await fetch("/api/engines", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        setEngines(data.engines || []);
+      } catch {
+        // 引擎探测失败时保留默认选项
+      }
+    };
+    void loadEngines();
     const timer = setInterval(() => {
       void loadProjects();
     }, 15000);
@@ -365,6 +388,7 @@ export function PatrolDashboard() {
           role: "ops_patrol",
           goal: newProjGoal.trim(),
           knowledge_mounts: newProjMounts,
+          runtime_engine: newProjEngine,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -375,6 +399,7 @@ export function PatrolDashboard() {
       setNewProjName("");
       setNewProjGoal("");
       setNewProjMounts([]);
+      setNewProjEngine("builtin");
       handleEnterProject(created);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -534,7 +559,6 @@ export function PatrolDashboard() {
     if (railSection === "projects") return isZh ? "AI 值守项目" : "AI Agent Projects";
     if (railSection === "runners") return isZh ? "Target Runners（执行节点）" : "Target Runners";
     if (railSection === "plugins") return isZh ? "插件管理（Plugins）" : "Plugins";
-    if (railSection === "contracts") return isZh ? "合同审查（Contracts）" : "Contract Review";
     if (railSection === "knowledge") return isZh ? "知识管理（Knowledge）" : "Knowledge";
     if (railSection === "users") return isZh ? "用户管理（Users）" : "User Management";
     if (!activeProject) return isZh ? "请选择项目" : "Select a Project";
@@ -677,14 +701,55 @@ export function PatrolDashboard() {
                   : "Create a project → define goal → AI requests needed info → review schedule & notifications → run 24/7."}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowCreateModal(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#2563eb] px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-[#1d4ed8]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {isZh ? "新建项目" : "New Project"}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {sandboxQueue && (
+                <span
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#e2dfec] bg-[#faf9fc] px-3 text-[11.5px] font-medium text-[#4b4259]"
+                  title={
+                    sandboxQueue.docker_ready
+                      ? isZh
+                        ? "Docker 沙箱已就绪"
+                        : "Docker sandbox ready"
+                      : isZh
+                        ? "未检测到 Docker，使用进程内沙箱"
+                        : "Docker not ready, using in-process sandbox"
+                  }
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      sandboxQueue.running.length > 0
+                        ? "bg-emerald-500"
+                        : sandboxQueue.queued.length > 0
+                          ? "bg-amber-400"
+                          : "bg-[#b2abc2]"
+                    }`}
+                  />
+                  <span>
+                    {isZh ? "沙箱队列" : "Sandbox queue"}:{" "}
+                    <strong className="text-[#1d1729]">
+                      {sandboxQueue.running.length}/{sandboxQueue.max_concurrency}
+                    </strong>
+                  </span>
+                  <span className="text-[#b2abc2]">·</span>
+                  <span>
+                    {isZh ? "排队" : "queued"}{" "}
+                    <strong className="text-[#1d1729]">{sandboxQueue.queued.length}</strong>
+                  </span>
+                  <span className="text-[#b2abc2]">·</span>
+                  <span className="font-mono text-[11px] text-[#6e6580]">
+                    {sandboxQueue.backend}
+                  </span>
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(true)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#2563eb] px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-[#1d4ed8]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {isZh ? "新建项目" : "New Project"}
+              </button>
+            </div>
           </div>
 
           {projects.length === 0 ? (
@@ -719,11 +784,20 @@ export function PatrolDashboard() {
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-sm font-bold text-[#1d1729] group-hover:text-[#1d4ed8]">
                           {p.name}
                         </span>
                         {statusBadge(p.status)}
+                        <span
+                          className="rounded border border-[#e2dfec] bg-[#faf9fc] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#6e6580]"
+                          title={`${isZh ? "执行引擎" : "Execution engine"}: ${engineLabel(
+                            p.runtime_engine ?? "builtin",
+                            isZh,
+                          )}`}
+                        >
+                          {p.runtime_engine ?? "builtin"}
+                        </span>
                       </div>
                       <p className="mt-1 line-clamp-2 text-xs text-[#6e6580]">
                         {p.goal || (isZh ? "尚未填写项目目标，点击进入配置" : "No goal set yet")}
@@ -794,9 +868,6 @@ export function PatrolDashboard() {
           onRefresh={() => void loadProjects()}
         />
       )}
-
-      {/* === 视图 0C2: 合同审查智能体工作台 === */}
-      {railSection === "contracts" && <ContractsView />}
 
       {/* === 视图 0C3: Obsidian 风格知识管理 === */}
       {railSection === "knowledge" && <KnowledgeView />}
@@ -1286,6 +1357,13 @@ export function PatrolDashboard() {
                 className="w-full rounded-md border border-[#d9d5e3] px-3 py-2 text-xs text-[#1d1729] outline-none focus:border-[#2563eb]"
               />
             </div>
+
+            <EngineSelector
+              engines={engines}
+              value={newProjEngine}
+              onChange={setNewProjEngine}
+              isZh={isZh}
+            />
 
             <KnowledgeMountPicker
               value={newProjMounts}

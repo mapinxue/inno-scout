@@ -20,7 +20,6 @@ import {
   Plus,
   Puzzle,
   Radio,
-  Scale,
   Search,
   Settings,
   SlidersHorizontal,
@@ -37,7 +36,6 @@ export type RailSection =
   | "projects"
   | "runners"
   | "plugins"
-  | "contracts"
   | "knowledge"
   | "users"
   | "issues"
@@ -84,7 +82,6 @@ const RAIL_ITEMS: { id: RailSection; labelKey: MessageKey; fallbackEn: string; f
   { id: "projects", labelKey: "rail.issues", fallbackEn: "Projects", fallbackZh: "项目", icon: FolderKanban },
   { id: "runners", labelKey: "rail.issues", fallbackEn: "Runners", fallbackZh: "节点", icon: Cpu },
   { id: "plugins", labelKey: "rail.issues", fallbackEn: "Plugins", fallbackZh: "插件", icon: Puzzle },
-  { id: "contracts", labelKey: "rail.issues", fallbackEn: "Contracts", fallbackZh: "合同审查", icon: Scale },
   { id: "knowledge", labelKey: "rail.issues", fallbackEn: "Knowledge", fallbackZh: "知识", icon: BookOpen },
   { id: "users", labelKey: "rail.issues", fallbackEn: "Users", fallbackZh: "用户", icon: Users, adminOnly: true },
   { id: "issues", labelKey: "rail.issues", fallbackEn: "Issues", fallbackZh: "问题", icon: ListChecks },
@@ -163,15 +160,11 @@ export function SentryShell({
           ? isZh
             ? "插件管理"
             : "Plugins"
-          : railSection === "contracts"
+          : railSection === "knowledge"
             ? isZh
-              ? "合同审查"
-              : "Contract Review"
-            : railSection === "knowledge"
-              ? isZh
-                ? "知识管理"
-                : "Knowledge"
-              : railSection === "users"
+              ? "知识管理"
+              : "Knowledge"
+            : railSection === "users"
             ? isZh
               ? "用户管理"
               : "Users"
@@ -201,7 +194,6 @@ export function SentryShell({
                 item.id === "projects" ||
                 item.id === "runners" ||
                 item.id === "plugins" ||
-                item.id === "contracts" ||
                 item.id === "knowledge" ||
                 item.id === "users"
                   ? isZh

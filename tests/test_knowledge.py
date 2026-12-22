@@ -3,20 +3,12 @@ from __future__ import annotations
 import base64
 import io
 import sqlite3
-import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from inno_scout.config import AppSettings, PatrolConfig, PatrolDefaults, ServiceTarget
-from inno_scout.contracts.models import RuntimeKind
-from inno_scout.contracts.parser import parse_contract
-from inno_scout.contracts.pipeline import compute_review
-from inno_scout.contracts.playbook import default_playbook
-from inno_scout.contracts.runtime.base import ContractReviewRequest
-from inno_scout.contracts.service import ContractReviewService
-from inno_scout.contracts.store import ContractStore
 from inno_scout.knowledge import KnowledgeExtractor, KnowledgeStore
 from inno_scout.knowledge.extractor import deterministic_markdown
 from inno_scout.knowledge.store import split_frontmatter
@@ -361,7 +353,7 @@ def test_resolve_mounts_folder_file_dedup_and_missing(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# ProjectStore / ContractStore migrations
+# ProjectStore migrations
 # ---------------------------------------------------------------------------
 
 
@@ -401,150 +393,6 @@ def test_sqlite_migrations_add_knowledge_mounts_columns(tmp_path: Path) -> None:
     updated = project_store.update_project(created.id, knowledge_mounts=["docs/a.md"])
     assert updated is not None and updated.knowledge_mounts == ["docs/a.md"]
 
-    contracts_db = tmp_path / "old_contracts.db"
-    with sqlite3.connect(contracts_db) as conn:
-        conn.execute(
-            """
-            CREATE TABLE contract_reviews (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER,
-                title TEXT NOT NULL,
-                filename TEXT NOT NULL,
-                source_type TEXT NOT NULL DEFAULT 'docx',
-                file_sha256 TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending',
-                runtime TEXT NOT NULL DEFAULT 'builtin',
-                overall_risk TEXT,
-                summary TEXT NOT NULL DEFAULT '',
-                risks_count INTEGER NOT NULL DEFAULT 0,
-                high_count INTEGER NOT NULL DEFAULT 0,
-                medium_count INTEGER NOT NULL DEFAULT 0,
-                low_count INTEGER NOT NULL DEFAULT 0,
-                error TEXT,
-                callback_url TEXT NOT NULL DEFAULT '',
-                duration_ms REAL NOT NULL DEFAULT 0,
-                cost_usd REAL,
-                report_json TEXT,
-                created_at TEXT NOT NULL,
-                completed_at TEXT
-            )
-            """
-        )
-    contract_store = ContractStore(contracts_db)
-    cols = {
-        row[1]
-        for row in sqlite3.connect(contracts_db)
-        .execute("PRAGMA table_info(contract_reviews)")
-        .fetchall()
-    }
-    assert "knowledge_mounts_json" in cols
-    record = contract_store.create_review(
-        title="迁移审查",
-        filename="c.txt",
-        source_type="text",
-        file_sha256="x",
-        runtime="builtin",
-        knowledge_mounts=["templates/nda.md"],
-    )
-    assert record.knowledge_mounts == ["templates/nda.md"]
-
-
-# ---------------------------------------------------------------------------
-# Contract review: knowledge context injection
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_compute_review_injects_knowledge_context(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import inno_scout.contracts.pipeline as pipeline_mod
-    from inno_scout.contracts.runtime.base import RuntimeOutcome
-
-    captured: dict[str, Any] = {}
-
-    class _CapturingRuntime:
-        name = "stub"
-
-        async def review(self, request: ContractReviewRequest) -> RuntimeOutcome:
-            captured["request"] = request
-            return RuntimeOutcome(runtime="stub", summary="done", model="stub")
-
-    monkeypatch.setattr(pipeline_mod, "build_runtime", lambda *a, **kw: _CapturingRuntime())
-    settings = AppSettings(state_db_path=tmp_path / "x.db", mock_ai=True)
-    original = "技术服务合同\n第一条 付款\n验收后 30 日内付款。".encode()
-    knowledge = "### [Knowledge: templates/nda.md]\n红线：付款前必须验收。"
-    comp = await compute_review(
-        settings,
-        review_id=1,
-        title="测试合同",
-        filename="c.txt",
-        original=original,
-        runtime="builtin",
-        mock_ai=True,
-        knowledge_context=knowledge,
-    )
-    request = captured["request"]
-    assert request.knowledge_context == knowledge
-    assert any(
-        ev["event"] == "knowledge_mounted" and ev["payload"]["chars"] == len(knowledge)
-        for ev in comp.audit
-    )
-
-    # 无知识挂载时不产生 knowledge_mounted 审计事件
-    await compute_review(
-        settings,
-        review_id=2,
-        title="测试合同",
-        filename="c.txt",
-        original=original,
-        runtime="builtin",
-        mock_ai=True,
-    )
-    assert captured["request"].knowledge_context == ""
-
-
-@pytest.mark.asyncio
-async def test_service_contract_review_with_knowledge_mounts(tmp_path: Path) -> None:
-    settings = AppSettings(state_db_path=tmp_path / "contracts.db", llm_api_key="", mock_ai=True)
-    store = ContractStore(settings.state_db_path)
-    knowledge = KnowledgeStore(settings.state_db_path.parent / "knowledge")
-    knowledge.save_note(
-        "contracts/redlines/nda.md",
-        "---\ntitle: NDA 红线\n---\n\n红线：保密期限不得超过 5 年。",
-    )
-    service = ContractReviewService(settings, store, mock_ai=True)
-
-    record = service.create_review(
-        title="技术服务合同",
-        filename="sample.txt",
-        data="技术服务合同\n第一条 付款\n验收后 30 日内付款。\n第二条 保密\n保密期限为 10 年。".encode(),
-        runtime=RuntimeKind.BUILTIN.value,
-        knowledge_mounts=["contracts/redlines", "missing/path"],
-    )
-    assert record.knowledge_mounts == ["contracts/redlines", "missing/path"]
-
-    finished = await service.run_review(record.id)
-    assert finished.status.value == "completed", finished.error
-    events = service.store.list_audit(record.id)
-    knowledge_events = [item for item in events if item["event"] == "knowledge_mounted"]
-    assert len(knowledge_events) == 1
-    assert knowledge_events[0]["payload"]["chars"] > 0
-
-    # 外部 CLI 提示词也包含挂载知识
-    from inno_scout.contracts.runtime.external import build_inline_prompt, build_task_brief
-
-    index = parse_contract("sample.txt", "第一条 付款\n验收后付款。".encode())
-    req = ContractReviewRequest(
-        review_id=1,
-        title="t",
-        index=index,
-        playbook=default_playbook(),
-        knowledge_context="### [Knowledge: contracts/redlines/nda.md]\n红线：保密期限不得超过 5 年。",
-    )
-    assert "KNOWLEDGE" in build_inline_prompt(req)
-    assert "保密期限不得超过 5 年" in build_inline_prompt(req)
-    assert "KNOWLEDGE.md" in build_task_brief(req)
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +433,7 @@ async def test_patrol_runner_passes_knowledge_context_to_analyzer(tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
-# Web API: /api/knowledge/* + project & contract knowledge mounts
+# Web API: /api/knowledge/* + project knowledge mounts
 # ---------------------------------------------------------------------------
 
 
@@ -739,7 +587,7 @@ def test_knowledge_api_endpoints(tmp_path: Path) -> None:
         assert client.get("/api/knowledge/tree", headers=headers).json()["total_folders"] == 0
 
 
-def test_project_and_contract_api_with_knowledge_mounts(tmp_path: Path) -> None:
+def test_project_api_with_knowledge_mounts(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 
     app = _make_app(tmp_path)
@@ -840,34 +688,3 @@ def test_project_and_contract_api_with_knowledge_mounts(tmp_path: Path) -> None:
         assert refreshed is not None
         ctx = runtime.resolve_knowledge_context(refreshed.knowledge_mounts)
         assert "### [Knowledge: ops/servers/prod.md]" in ctx
-
-        # --- 合同审查携带 knowledge_mounts ---
-        contract_resp = client.post(
-            "/api/contracts/reviews",
-            json={
-                "title": "保密协议",
-                "filename": "nda.txt",
-                "content_base64": base64.b64encode(
-                    "保密协议\n第一条 保密期限\n保密期限为 10 年。".encode()
-                ).decode("ascii"),
-                "runtime": "builtin",
-                "knowledge_mounts": ["contracts/templates"],
-            },
-            headers=headers,
-        )
-        assert contract_resp.status_code == 200, contract_resp.text
-        review = contract_resp.json()["review"]
-        assert review["knowledge_mounts"] == ["contracts/templates"]
-        review_id = review["id"]
-
-        detail: dict[str, Any] = {}
-        for _ in range(120):
-            resp = client.get(f"/api/contracts/reviews/{review_id}", headers=headers)
-            assert resp.status_code == 200
-            detail = resp.json()
-            if detail["review"]["status"] in {"completed", "failed"}:
-                break
-            time.sleep(0.05)
-        assert detail["review"]["status"] == "completed", detail["review"].get("error")
-        assert any(event["event"] == "knowledge_mounted" for event in detail["audit"])
-        assert detail["report"] is not None

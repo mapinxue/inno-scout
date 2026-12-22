@@ -1,0 +1,608 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import uuid
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from inno_scout.analyzer import BaseAnalyzer, MockAnalyzer, OpenAIAnalyzer
+from inno_scout.collectors import DEFAULT_COLLECTORS
+from inno_scout.config import AppSettings, PatrolConfig
+from inno_scout.engines import CLI_ENGINE_KINDS, create_cli_engine
+from inno_scout.engines.proc import run_cli_process
+from inno_scout.models import Observation, PatrolReport
+
+VALID_RUNTIME_ENGINES: tuple[str, ...] = ("builtin", *CLI_ENGINE_KINDS)
+
+# 透传给沙箱容器的环境变量（模型凭据 / 网关 / 代理 / 模型覆盖等）
+_SANDBOX_ENV_KEYS: tuple[str, ...] = (
+    "LLM_API_KEY",
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "LLM_TIMEOUT_SECONDS",
+    "MOCK_AI",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_MODEL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "ENGINE_TIMEOUT_SECONDS",
+    "CODEX_MODEL",
+    "CLAUDE_MODEL",
+    "SANDBOX_MAX_CONCURRENT",
+    "SANDBOX_MODE",
+    "SANDBOX_VOLUME",
+    "SANDBOX_IMAGE",
+    "SANDBOX_MEMORY",
+    "SANDBOX_CPUS",
+    "SANDBOX_TIMEOUT_SECONDS",
+)
+
+CLI_PROMPT = (
+    "请阅读当前目录下的 OBSERVATIONS.json（巡查观测数据）、OUTPUT_SCHEMA.json（输出 JSON Schema）"
+    "以及若存在的 KNOWLEDGE.md（项目挂载知识库），综合研判服务健康与安全状况，"
+    "最终只输出符合 OUTPUT_SCHEMA.json 的 JSON。"
+)
+
+
+class ProjectSandboxRequest(BaseModel):
+    """一次项目巡查执行请求（控制面生成并写入沙箱）。"""
+
+    project_id: int
+    project_name: str
+    goal: str = ""
+    runtime_engine: str = "builtin"
+    patrol_config: dict[str, Any] = {}
+    output_spec: dict[str, Any] = {}
+    knowledge_context: str = ""
+    dry_run: bool = False
+    observations: list[dict[str, Any]] | None = None
+
+
+def detect_sandbox_volume(mount_target: str = "/app/data") -> str:
+    """从 /proc/self/mountinfo 推断 mount_target 挂载的 Docker 命名卷。
+
+    容器内 /app/data 由 compose 命名卷（如 inno-scout_scout_data）挂载时，
+    mountinfo 的挂载源会包含 /volumes/<卷名>/_data；识别出卷名后，
+    控制面拉起沙箱容器时可直接挂同一个卷。
+    """
+    try:
+        for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) <= 9 or parts[4] != mount_target:
+                continue
+            try:
+                dash = parts.index("-")
+            except ValueError:
+                continue
+            source = parts[dash + 2] if len(parts) > dash + 2 else ""
+            if "/volumes/" in source:
+                tail = source.split("/volumes/", 1)[1]
+                return tail.split("/", 1)[0]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _build_builtin_analyzer(settings: AppSettings, *, mock_ai: bool) -> BaseAnalyzer:
+    if mock_ai or not settings.llm_api_key.strip():
+        return MockAnalyzer()
+    return OpenAIAnalyzer(
+        api_key=settings.llm_api_key,
+        base_url=settings.llm_base_url,
+        model=settings.llm_model,
+        timeout_seconds=settings.llm_timeout_seconds,
+    )
+
+
+async def _collect_observations(config: PatrolConfig) -> list[Observation]:
+    tasks = [
+        collector.collect(target, config.defaults)
+        for target in config.services
+        for collector in DEFAULT_COLLECTORS
+    ]
+    if not tasks:
+        return []
+    results = await asyncio.gather(*tasks)
+    observations: list[Observation] = []
+    for batch in results:
+        observations.extend(batch)
+    return observations
+
+
+def _cli_model(settings: AppSettings, engine: str) -> str:
+    if engine == "codex":
+        return settings.codex_model.strip()
+    if engine == "claude_code":
+        return settings.claude_model.strip()
+    return ""
+
+
+def _build_cli_prompt(
+    req: ProjectSandboxRequest,
+    observations: list[Observation],
+    name: str,
+) -> str:
+    observations_json = json.dumps(
+        [o.model_dump(mode="json") for o in observations], ensure_ascii=False, indent=2
+    )
+    knowledge = (req.knowledge_context or "").strip()
+    knowledge_section = f"\n\n===== KNOWLEDGE =====\n{knowledge}" if knowledge else ""
+    goal_section = f"\n项目目标：{req.goal}" if req.goal.strip() else ""
+    return (
+        "你是资深 SRE 与应用安全工程师，请根据以下服务巡查观测数据与项目知识库，"
+        "综合研判服务健康与安全状况，输出结构化的 PatrolReport JSON。\n"
+        "要求：\n"
+        "- overall_severity 取值仅限 ok / info / warning / critical；\n"
+        "- executive_summary 为中文摘要；\n"
+        "- findings 为数组，每条包含 service、category（health 或 security）、"
+        "severity（ok / info / warning / critical）、title、description、evidence（字符串数组）、"
+        "recommendation；\n"
+        "- patrol_name 固定为项目名称。\n\n"
+        f"项目名称：{name}{goal_section}\n\n"
+        f"===== OBSERVATIONS =====\n{observations_json}"
+        f"{knowledge_section}"
+    )
+
+
+async def _run_cli_engine(
+    settings: AppSettings,
+    req: ProjectSandboxRequest,
+    observations: list[Observation],
+    engine: str,
+    name: str,
+) -> PatrolReport:
+    schema = PatrolReport.model_json_schema()
+    model = _cli_model(settings, engine)
+    cli_engine = create_cli_engine(
+        engine,
+        model=model,
+        timeout_seconds=settings.engine_timeout_seconds,
+    )
+    with tempfile.TemporaryDirectory(prefix=f"inno-scout-project-{req.project_id}-") as tmp:
+        workdir = Path(tmp)
+        (workdir / "OBSERVATIONS.json").write_text(
+            json.dumps(
+                [o.model_dump(mode="json") for o in observations],
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        knowledge = (req.knowledge_context or "").strip()
+        if knowledge:
+            (workdir / "KNOWLEDGE.md").write_text(knowledge, encoding="utf-8")
+        (workdir / "OUTPUT_SCHEMA.json").write_text(
+            json.dumps(schema, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        prompt = (
+            _build_cli_prompt(req, observations, name)
+            if engine == "codex"
+            else CLI_PROMPT
+        )
+        result = await cli_engine.run_structured(
+            prompt=prompt,
+            workdir=workdir,
+            output_schema=schema,
+        )
+
+    if not result.ok or result.structured is None:
+        raise RuntimeError(result.error or f"{engine} 引擎未返回结构化结果")
+
+    payload = dict(result.structured)
+    payload.setdefault("patrol_name", name)
+    payload.setdefault("analyzer_name", engine)
+    if not payload.get("analyzer_name"):
+        payload["analyzer_name"] = engine
+    return PatrolReport.model_validate(payload)
+
+
+async def execute_project_analysis(
+    settings: AppSettings,
+    req: ProjectSandboxRequest,
+    *,
+    mock_ai: bool = False,
+) -> PatrolReport:
+    """执行一次项目巡查分析（内置多引擎 / codex / claude_code）。"""
+    config = PatrolConfig.model_validate(req.patrol_config or {})
+    name = req.project_name.strip() or config.patrol_name
+    config.patrol_name = name
+    engine = (req.runtime_engine or "builtin").strip() or "builtin"
+    if engine not in VALID_RUNTIME_ENGINES:
+        raise ValueError(f"未知的执行引擎: {engine}")
+
+    if req.observations is not None:
+        observations = [Observation.model_validate(item) for item in req.observations]
+    else:
+        observations = await _collect_observations(config)
+
+    if engine == "builtin" or mock_ai:
+        analyzer = _build_builtin_analyzer(settings, mock_ai=mock_ai)
+        report = await analyzer.analyze(name, observations, extra_context=req.knowledge_context)
+        if engine != "builtin":
+            report = report.model_copy(
+                update={
+                    "analyzer_name": f"{report.analyzer_name} ({engine} offline fallback)",
+                    "executive_summary": (
+                        f"{report.executive_summary}\n\n"
+                        f"[{engine} 引擎在 MOCK_AI 模式下回退为内置分析器]"
+                    ),
+                }
+            )
+        return report
+
+    try:
+        return await _run_cli_engine(settings, req, observations, engine, name)
+    except Exception as exc:  # noqa: BLE001 - CLI 失败时优雅降级到内置分析器
+        fallback = _build_builtin_analyzer(settings, mock_ai=mock_ai)
+        report = await fallback.analyze(
+            name, observations, extra_context=req.knowledge_context
+        )
+        note = f"[{engine} 引擎执行失败，已回退为内置分析器：{str(exc)[:300]}]"
+        return report.model_copy(
+            update={
+                "executive_summary": f"{report.executive_summary}\n\n{note}",
+            }
+        )
+
+
+def run_project_sandbox_job(
+    *,
+    request_path: Path,
+    result_path: Path,
+    data_root: Path,
+) -> int:
+    """在独立沙箱容器内执行一次项目巡查分析，并将结果写入 result_path。
+
+    请求 JSON（控制面写入）: ProjectSandboxRequest
+    结果 JSON（沙箱写出）: {ok: true, report: {...}} 或 {ok: false, error: "..."}
+    """
+    request_path = Path(request_path)
+    result_path = Path(result_path)
+    Path(data_root)  # 保留参数：容器内共享数据根目录（挂载卷挂载点）
+    try:
+        request = ProjectSandboxRequest.model_validate(
+            json.loads(request_path.read_text(encoding="utf-8"))
+        )
+        settings = AppSettings()
+        report = asyncio.run(
+            execute_project_analysis(settings, request, mock_ai=settings.mock_ai)
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "report": report.model_dump(mode="json"),
+        }
+        result_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        try:
+            result_path.write_text(
+                json.dumps({"ok": False, "error": str(exc)[:2000]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
+
+
+class ProjectSandboxExecutor:
+    """项目巡查执行器：docker 一次性沙箱容器 / 进程内执行。
+
+    sandbox 模式（auto/docker）：每个项目巡查任务在独立的一次性 Docker 沙箱容器内执行
+    `inno-scout project-sandbox` 子命令；不可用时退化为进程内 asyncio 执行。
+    """
+
+    def __init__(
+        self,
+        settings: AppSettings,
+        *,
+        mock_ai: bool = False,
+        data_root: Path | None = None,
+    ) -> None:
+        self.settings = settings
+        self.mock_ai = mock_ai
+        self.data_root = Path(data_root or settings.state_db_path.parent).resolve()
+        self._docker_ready: bool | None = None
+
+    # --- sandbox backend ---
+
+    def resolve_sandbox_volume(self) -> str:
+        configured = (self.settings.sandbox_volume or "").strip()
+        if configured:
+            return configured
+        detected = detect_sandbox_volume()
+        if detected:
+            return detected
+        return os.environ.get("SANDBOX_VOLUME", "").strip()
+
+    def sandbox_image(self) -> str:
+        image = (self.settings.sandbox_image or "").strip()
+        return image or os.environ.get("SANDBOX_IMAGE", "").strip() or "inno-scout:latest"
+
+    def docker_sandbox_ready(self) -> bool:
+        """Docker 沙箱是否可用：docker CLI 存在 + daemon 可达 + 能确定共享卷。"""
+        if self._docker_ready is not None:
+            return self._docker_ready
+        ok = False
+        if shutil.which("docker") and self.resolve_sandbox_volume():
+            try:
+                proc = subprocess.run(
+                    ["docker", "info", "--format", "{{.ServerVersion}}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                ok = proc.returncode == 0 and bool((proc.stdout or "").strip())
+            except Exception:  # noqa: BLE001
+                ok = False
+        self._docker_ready = ok
+        return ok
+
+    def sandbox_backend(self) -> str:
+        """解析当前应使用的沙箱后端：'docker'（独立容器）或 'process'（进程内）。"""
+        mode = (self.settings.sandbox_mode or "auto").strip().lower()
+        if mode == "process":
+            return "process"
+        if mode == "docker":
+            if not self.docker_sandbox_ready():
+                raise RuntimeError(
+                    "SANDBOX_MODE=docker，但 Docker 不可用或无法确定共享卷"
+                    "（需挂载 /var/run/docker.sock 且设置 SANDBOX_VOLUME）"
+                )
+            return "docker"
+        return "docker" if self.docker_sandbox_ready() else "process"
+
+    def sandbox_status(self) -> dict[str, Any]:
+        """供 API 展示当前沙箱后端/并发配置（不抛异常）。"""
+        mode = (self.settings.sandbox_mode or "auto").strip().lower() or "auto"
+        try:
+            backend = self.sandbox_backend()
+        except Exception:  # noqa: BLE001
+            backend = "process"
+        return {
+            "mode": mode,
+            "backend": backend,
+            "max_concurrency": max(1, int(self.settings.sandbox_max_concurrent)),
+            "volume": self.resolve_sandbox_volume(),
+            "image": self.sandbox_image(),
+        }
+
+    def _sandbox_env_args(self) -> list[str]:
+        args: list[str] = []
+        for key in _SANDBOX_ENV_KEYS:
+            if key == "MOCK_AI" and self.mock_ai:
+                continue
+            value = os.environ.get(key)
+            if value:
+                args += ["-e", f"{key}={value}"]
+        if self.mock_ai:
+            args += ["-e", "MOCK_AI=true"]
+        return args
+
+    def build_docker_sandbox_command(
+        self,
+        *,
+        project_id: int,
+        request_rel: str,
+        result_rel: str,
+        container_name: str,
+    ) -> list[str]:
+        """构造一次性沙箱容器（docker run）命令。"""
+        volume = self.resolve_sandbox_volume()
+        cmd: list[str] = [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--label",
+            "inno-scout.sandbox=true",
+            "--label",
+            f"inno-scout.project-id={project_id}",
+            "--add-host",
+            "host.docker.internal:host-gateway",
+            "-v",
+            f"{volume}:/app/data",
+            *self._sandbox_env_args(),
+        ]
+        memory = (self.settings.sandbox_memory or "").strip()
+        if memory:
+            cmd += ["--memory", memory]
+        cpus = (self.settings.sandbox_cpus or "").strip()
+        if cpus:
+            cmd += ["--cpus", cpus]
+        cmd += [
+            self.sandbox_image(),
+            "project-sandbox",
+            "--data-root",
+            "/app/data",
+            "--request",
+            f"/app/data/{request_rel}",
+            "--result",
+            f"/app/data/{result_rel}",
+        ]
+        return cmd
+
+    async def _execute_in_docker_sandbox(
+        self, req: ProjectSandboxRequest
+    ) -> PatrolReport:
+        sandbox_dir = self.data_root / ".sandbox"
+        sandbox_dir.mkdir(parents=True, exist_ok=True)
+        token = uuid.uuid4().hex[:8]
+        request_rel = f".sandbox/project-{req.project_id}-{token}.request.json"
+        result_rel = f".sandbox/project-{req.project_id}-{token}.result.json"
+        request_path = self.data_root / request_rel
+        result_path = self.data_root / result_rel
+        request_path.write_text(
+            json.dumps(req.model_dump(mode="json"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        result_path.unlink(missing_ok=True)
+
+        container_name = f"inno-scout-proj-{req.project_id}-{token}"
+        cmd = self.build_docker_sandbox_command(
+            project_id=req.project_id,
+            request_rel=request_rel,
+            result_rel=result_rel,
+            container_name=container_name,
+        )
+        timeout_seconds = float(self.settings.sandbox_timeout_seconds)
+        res = await run_cli_process(cmd, timeout_seconds=timeout_seconds)
+        if res.timed_out:
+            with contextlib.suppress(Exception):
+                await run_cli_process(
+                    ["docker", "rm", "-f", container_name], timeout_seconds=15
+                )
+            raise RuntimeError(f"沙箱容器超时（>{timeout_seconds:.0f}s）已强制终止")
+
+        payload: dict[str, Any] | None = None
+        if result_path.exists():
+            try:
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                payload = None
+        if payload is None:
+            detail = (res.stderr or res.stdout or "").strip()[-500:]
+            raise RuntimeError(f"沙箱容器未产出结果（exit {res.exit_code}）：{detail}")
+        if not payload.get("ok"):
+            raise RuntimeError(str(payload.get("error") or "沙箱容器执行失败")[:1500])
+        return PatrolReport.model_validate(payload["report"])
+
+    async def execute(
+        self, req: ProjectSandboxRequest, slot: str = "process"
+    ) -> PatrolReport:
+        """执行一个项目巡查任务（由 ProjectSandboxScheduler 的某个槽位调用）。"""
+        backend = self.sandbox_backend()
+        if backend == "docker":
+            return await self._execute_in_docker_sandbox(req)
+        return await execute_project_analysis(self.settings, req, mock_ai=self.mock_ai)
+
+
+class _QueueItem:
+    __slots__ = ("project_id", "fn", "future")
+
+    def __init__(
+        self,
+        project_id: int,
+        fn: Callable[[str], Awaitable[Any]],
+        future: asyncio.Future[Any],
+    ) -> None:
+        self.project_id = project_id
+        self.fn = fn
+        self.future = future
+
+
+class ProjectSandboxScheduler:
+    """项目巡查沙箱队列：FIFO 排队 + 最多 max_concurrency 个沙箱并行（X 个槽位轮转）。
+
+    每个 worker 对应一个"沙箱槽位"（slot: sandbox-1 … sandbox-X）；同一时刻最多 X 个
+    项目巡查在执行（docker 沙箱模式下即为最多 X 个沙箱容器同时在跑）。
+    """
+
+    def __init__(self, executor: ProjectSandboxExecutor, *, max_concurrency: int = 2) -> None:
+        self.executor = executor
+        self.max_concurrency = max(1, int(max_concurrency))
+        self._queue: asyncio.Queue[_QueueItem | None] = asyncio.Queue()
+        self._workers: list[asyncio.Task[Any]] = []
+        self._queued_ids: list[int] = []
+        self._running: list[tuple[int, str]] = []
+        self._started = False
+
+    # --- lifecycle ---
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        for index in range(self.max_concurrency):
+            slot = f"sandbox-{index + 1}"
+            self._workers.append(
+                asyncio.create_task(self._worker(slot), name=f"project-{slot}")
+            )
+
+    async def stop(self) -> None:
+        if not self._started:
+            return
+        self._started = False
+        for task in self._workers:
+            task.cancel()
+        for task in self._workers:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._workers.clear()
+        while not self._queue.empty():
+            item = self._queue.get_nowait()
+            if item is not None and not item.future.done():
+                item.future.cancel()
+            self._queue.task_done()
+        self._queued_ids.clear()
+        self._running.clear()
+
+    # --- queue ops ---
+
+    def enqueue(
+        self,
+        project_id: int,
+        fn: Callable[[str], Awaitable[Any]],
+    ) -> asyncio.Future[Any]:
+        """入队一个项目巡查任务，返回可 await 的 Future 句柄。"""
+        if not self._started:
+            self.start()
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Any] = loop.create_future()
+        self._queued_ids.append(project_id)
+        self._queue.put_nowait(_QueueItem(project_id, fn, future))
+        return future
+
+    def snapshot(self) -> dict[str, Any]:
+        status = self.executor.sandbox_status()
+        return {
+            "max_concurrency": self.max_concurrency,
+            "running": [
+                {"project_id": project_id, "slot": slot}
+                for project_id, slot in self._running
+            ],
+            "queued": list(self._queued_ids),
+            "idle_slots": max(0, self.max_concurrency - len(self._running)),
+            "backend": status["backend"],
+            "docker_ready": self.executor.docker_sandbox_ready(),
+        }
+
+    # --- worker ---
+
+    async def _worker(self, slot: str) -> None:
+        while True:
+            item = await self._queue.get()
+            try:
+                if item is None:
+                    return
+                with contextlib.suppress(ValueError):
+                    self._queued_ids.remove(item.project_id)
+                self._running.append((item.project_id, slot))
+                try:
+                    result = await item.fn(slot)
+                except Exception as exc:  # noqa: BLE001
+                    if not item.future.done():
+                        item.future.set_exception(exc)
+                else:
+                    if not item.future.done():
+                        item.future.set_result(result)
+                finally:
+                    with contextlib.suppress(ValueError):
+                        self._running.remove((item.project_id, slot))
+            finally:
+                self._queue.task_done()

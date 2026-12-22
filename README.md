@@ -16,8 +16,8 @@
 - **项目级告警配置**：每个项目可独立设置巡查周期、最低告警等级、冷却时间和飞书或通用 Webhook。
 - **远程 Target Runner**：把轻量执行节点部署到隔离内网或私有 VPC，通过单向出网完成心跳、拉取任务和回传观测，无需开放入站端口。
 - **自定义插件工作台**：在浏览器中编写和试跑 Python 或 TypeScript 脚本，管理插件专属环境变量，并用 `plugin.md` 记录用途与输入输出契约。
-- **知识管理（Obsidian 风格）**：在 `<data_dir>/knowledge/` 下以纯文件夹树 + Markdown 笔记维护企业知识，上传 `.docx` / `.pdf` / `.md` / `.txt` / `.yaml` / `.json` / `.csv` 等材料后由 PydanticAI 蒸馏为带 YAML frontmatter 的结构化 Markdown，支持编辑与 AI 再蒸馏（`MOCK_AI=true` 时确定性兜底），并可挂载注入到巡查项目与合同审查。
-- **合同审查智能体**：上传 `.docx` / `.pdf` / 文本合同，确定性解析为段落锚点索引，由内置 PydanticAI 多专家 Agent 或外部 Codex CLI / Claude Code 执行引擎审查（内置 FIFO 任务队列，最多 X 个沙箱容器并发轮转，`X` 由 `CONTRACT_MAX_CONCURRENT` 配置，默认 2），输出经锚点校验的 Markdown 报告与带批注 Word 文档。
+- **知识管理（Obsidian 风格）**：在 `<data_dir>/knowledge/` 下以纯文件夹树 + Markdown 笔记维护企业知识，上传 `.docx` / `.pdf` / `.md` / `.txt` / `.yaml` / `.json` / `.csv` 等材料后由 PydanticAI 蒸馏为带 YAML frontmatter 的结构化 Markdown，支持编辑与 AI 再蒸馏（`MOCK_AI=true` 时确定性兜底）；知识文件夹（如 `ops/servers`、`sops`、`templates`）统一通过项目的 `knowledge_mounts` 挂载注入。
+- **多引擎与沙箱队列**：项目可按需选择 `builtin`（PydanticAI）/ `codex`（Codex CLI 无头）/ `claude_code`（Claude Code CLI 无头）执行引擎（`runtime_engine`）；项目巡查任务经 FIFO 有界并发队列调度（最多 `SANDBOX_MAX_CONCURRENT` 个槽位 `sandbox-1..X`，默认 2），每个任务在一次性 Docker 沙箱容器中执行 `inno-scout project-sandbox`（自动探测 `/app/data` 共享卷，Docker 不可用时自动回退 `process` 模式）。
 - **集中式管理控制台**：查看项目、问题流、巡查历史、风险趋势、Runner 节点与插件，支持中文/英文界面。
 
 ## 巡查如何运行
@@ -48,12 +48,12 @@ scout — FastAPI 控制面 :8080（仅 Docker 内网可见）
   ├─ 登录、TOTP 2FA 与项目级通知配置
   ├─ 多项目调度器与 SQLite 历史
   ├─ PydanticAI Intake / Plan / Patrol Agents
-  ├─ KnowledgeStore + KnowledgeExtractor（Obsidian 风格 Markdown 知识管理 + 项目/合同挂载）
-  ├─ 合同审查：ContractService + ReviewScheduler（X 槽位）+ Sandbox 容器 / CLI 引擎
+  ├─ KnowledgeStore + KnowledgeExtractor（Obsidian 风格 Markdown 知识管理 + 项目 knowledge_mounts 挂载）
+  ├─ 多引擎与沙箱队列：ProjectSandboxScheduler（X 槽位）+ ProjectSandboxExecutor + engines/（builtin / codex / claude_code）
   ├─ 内置健康与安全采集器
   └─ Runner 任务队列与插件试跑
            ▲
-           │ docker.sock + 共享卷：每任务一次性沙箱容器（inno-scout contract-sandbox）
+           │ docker.sock + 共享卷：每任务一次性沙箱容器（inno-scout project-sandbox）
            │
       Sandbox Container
            ▲
@@ -129,8 +129,11 @@ docker compose ps
 | `STATE_DB_PATH` | SQLite 状态文件路径；Docker Compose 默认使用持久化卷 |
 | `FEISHU_WEBHOOK_URL` / `GENERIC_WEBHOOK_URL` | CLI 或兼容巡查使用的全局通知目标；控制台项目在项目向导中单独配置 |
 | `ALERT_COOLDOWN_MINUTES` | CLI 巡查的默认告警冷却时间 |
-| `CONTRACT_WEBHOOK_TOKEN` | 外部审批流 / OA 触发合同审查的 Bearer Token；留空则关闭 Webhook 入口 |
-| `CONTRACT_MAX_CONCURRENT` / `CONTRACT_SANDBOX_MODE` | 合同审查最大并发沙箱数（默认 2）与沙箱后端（`auto` / `docker` / `process`） |
+| `SANDBOX_MAX_CONCURRENT` | 项目巡查沙箱队列最大并发槽位数（`sandbox-1..X`，默认 2） |
+| `SANDBOX_MODE` | 沙箱后端：`auto`（有 Docker 用一次性容器，否则进程内）/ `docker` / `process` |
+| `SANDBOX_VOLUME` / `SANDBOX_IMAGE` | Docker 沙箱使用的共享卷（留空自动探测 `/app/data` 挂载卷）与镜像（默认 `inno-scout:latest`） |
+| `SANDBOX_MEMORY` / `SANDBOX_CPUS` / `SANDBOX_TIMEOUT_SECONDS` | 单容器资源限制与执行超时（默认 900 秒） |
+| `ENGINE_TIMEOUT_SECONDS` / `CODEX_MODEL` / `CLAUDE_MODEL` | CLI 引擎单次执行超时（默认 600 秒）与模型覆盖（留空沿用 CLI 自身配置） |
 
 完整配置请参考 [`.env.example`](.env.example) 与 [`config/targets.example.yaml`](config/targets.example.yaml)。
 
@@ -175,14 +178,14 @@ Runner 会主动发送心跳、拉取任务，在本地执行健康与安全采�
 
 **当前边界：** 插件工作台目前用于独立编写、管理和试跑脚本，尚未自动编入项目的定时巡查流程；定时巡查使用的是内置健康与安全采集器。
 
-## 合同审查智能体
+## 项目的执行引擎与沙箱队列
 
-在控制台左侧打开「合同审查」，可以上传 `.docx` / `.pdf` / 文本合同并选择执行引擎：
+项目创建/编辑时选择执行引擎（`runtime_engine`）：
 
-- `builtin`：内置 PydanticAI 多专家 Agent（分诊 → 3 专家并行 → 仲裁），未配置 LLM Key 或 `MOCK_AI=true` 时自动降级为确定性规则引擎；
-- `codex` / `claude_code`：复用镜像内置的 Codex CLI / Claude Code CLI 无头执行，沿用 CLI 自身的模型配置或自定义网关（`CONTRACT_CODEX_MODEL` / `CONTRACT_CLAUDE_MODEL` 可覆盖模型）。
+- `builtin`（默认）：内置 PydanticAI 巡查分析器；未配置 `LLM_API_KEY` 或 `MOCK_AI=true` 时自动降级为确定性规则分析器；
+- `codex` / `claude_code`：复用镜像内置的 Codex CLI / Claude Code CLI 无头执行，沿用 CLI 自身的模型配置或自定义网关（`CODEX_MODEL` / `CLAUDE_MODEL` 可覆盖模型）。
 
-所有风险条目必须通过 `paragraph_id + exact_quote` 确定性锚点校验，完成后生成 Markdown 报告与带 Word 批注（comment）的 `.docx`。审查任务经内置 FIFO 队列调度，最多 `CONTRACT_MAX_CONCURRENT`（默认 2）个沙箱并发；Docker 模式下每个任务在一次性沙箱容器中执行 `inno-scout contract-sandbox`（compose 已挂载 `/var/run/docker.sock` 与共享 `scout_data` 卷），Docker 不可用时自动退化为进程内执行。外部审批流可通过 `CONTRACT_WEBHOOK_TOKEN` 调用 `POST /api/contracts/webhook/reviews`，创建时传入 `callback_url` 可在审查完成后收到回调。详见 [合同审查智能体 v1 实现说明](docs/guide/contract-review-implementation.md)。
+项目的巡查任务经内置 FIFO 队列调度，最多 `SANDBOX_MAX_CONCURRENT`（默认 2）个沙箱并发（槽位 `sandbox-1..X`）；Docker 模式下每个任务在一次性沙箱容器中执行 `inno-scout project-sandbox --request ... --result ... --data-root /app/data`（compose 已挂载 `/var/run/docker.sock` 与共享 `scout_data` 卷，控制面会自动探测 `/app/data` 挂载卷），Docker 不可用时自动退化为 `process` 进程内执行。可用 `GET /api/engines` 查看引擎探测结果、`GET /api/sandbox/queue` 查看队列与槽位状态；项目同时通过 `knowledge_mounts` 挂载知识文件夹（如 `ops/servers`、`sops`、`templates`）。详见 [多引擎与沙箱队列](docs/guide/sandbox-engines.md)。
 
 ## 安全设计
 
@@ -240,12 +243,11 @@ npm run docs:dev
 src/inno_scout/
   analyzer/      PydanticAI 巡查研判与规则模拟
   collectors/    HTTP 健康与安全采集器
-  projects/      项目、Intake/Plan Agents 与计划生成
   runners/       Target Runner 注册表与客户端
   plugins/       插件模型、存储与脚本执行器
   knowledge/     Obsidian 风格知识管理（KnowledgeStore / KnowledgeExtractor / 挂载解析）
-  contracts/     合同审查（解析/锚点/Playbook/Runtime/调度队列/沙箱）
-  engines/       Codex / Claude Code CLI 无头适配层
+  engines/       Codex / Claude Code CLI 无头适配层与探测
+  projects/      项目、Intake/Plan Agents、沙箱执行器与有界并发队列（sandbox.py）
   notifiers/     飞书与通用 Webhook
   auth/          登录、会话与 TOTP 2FA
   web/           FastAPI 控制面与调度器
@@ -262,8 +264,7 @@ config/          巡查目标 YAML 示例
 - [Target Runner](https://mapinxue.github.io/inno-scout/guide/runners)
 - [自定义插件](https://mapinxue.github.io/inno-scout/guide/plugins)
 - [知识管理](https://mapinxue.github.io/inno-scout/guide/knowledge)
-- [合同审查智能体架构](https://mapinxue.github.io/inno-scout/guide/contract-review-architecture)
-- [合同审查智能体 v1 实现](https://mapinxue.github.io/inno-scout/guide/contract-review-implementation)
+- [多引擎与沙箱队列](https://mapinxue.github.io/inno-scout/guide/sandbox-engines)
 - [安全与 2FA](https://mapinxue.github.io/inno-scout/guide/security)
 
 ## 当前边界

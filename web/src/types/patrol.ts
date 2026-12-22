@@ -71,6 +71,26 @@ export interface RunDetail extends RunSummary {
 }
 
 export type ProjectStatus = "draft" | "intake" | "planning" | "active" | "paused";
+export type RuntimeEngine = "builtin" | "codex" | "claude_code";
+
+export interface EngineInfo {
+  kind: RuntimeEngine;
+  label?: string;
+  available: boolean;
+  binary?: string;
+  version?: string;
+  detail?: string;
+  default?: boolean;
+}
+
+export interface SandboxQueueStatus {
+  max_concurrency: number;
+  running: Array<{ project_id: number; slot: string }>;
+  queued: number[];
+  backend: string;
+  docker_ready: boolean;
+  idle_slots?: number;
+}
 
 export interface IntakeField {
   key: string;
@@ -151,6 +171,7 @@ export interface ProjectRecord {
   plan: ProjectPlan | null;
   notification: NotificationConfig;
   knowledge_mounts?: string[];
+  runtime_engine?: RuntimeEngine;
   runner_id: number | null;
   last_run_at: string | null;
   next_run_at: string | null;

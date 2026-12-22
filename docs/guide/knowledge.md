@@ -1,6 +1,6 @@
 # 知识管理（Obsidian 风格 Markdown 知识库）
 
-`inno-scout` 内置一个 **Obsidian 风格**的知识管理模块：没有独立的“知识库”实体，也不依赖数据库表或向量索引，而是直接在数据目录下维护一棵**纯文件夹树 + Markdown（`.md`）笔记**。你可以把内部规范、运维手册、合同模板、红线条款等材料上传进来，由 AI 蒸馏为结构化 Markdown，再把文件夹或单篇笔记**挂载**到巡查项目与合同审查任务中，让 Agent 在研判时自动参考这些企业知识。
+`inno-scout` 内置一个 **Obsidian 风格**的知识管理模块：没有独立的“知识库”实体，也不依赖数据库表或向量索引，而是直接在数据目录下维护一棵**纯文件夹树 + Markdown（`.md`）笔记**。你可以把内部规范、运维手册、服务器信息、业务约束等材料上传进来，由 AI 蒸馏为结构化 Markdown，再把文件夹或单篇笔记**挂载**到巡查项目中，让 Agent 在规划与研判时自动参考这些企业知识。知识挂载完全统一在 **Projects** 内，通过项目的 `knowledge_mounts` 配置完成。
 
 代码位于 `src/inno_scout/knowledge/`：
 
@@ -24,7 +24,7 @@ src/inno_scout/knowledge/
 - 根目录 = `<data_dir>/knowledge/`，即 `STATE_DB_PATH` 所在目录下的 `knowledge/` 子目录。
   - 本地默认：`.data/knowledge/`
   - Docker Compose：`/app/data/knowledge/`（位于持久化的 `scout_data` 卷内）
-- Web 控制面与合同审查服务各自以同一数据目录构造 `KnowledgeStore`，因此共享同一棵目录树。
+- Web 控制面以同一数据目录构造 `KnowledgeStore`，规划、巡查与沙箱任务共享同一棵目录树。
 
 ### 目录树与笔记模型
 
@@ -75,9 +75,9 @@ src/inno_scout/knowledge/
   - `MOCK_AI=true` 或未配置 API Key 时，原样返回笔记内容，不做修改；
   - AI 调用失败或输出无效时同样安全回退为原文，不会损坏笔记。
 
-## 挂载到巡查项目与合同审查
+## 挂载到巡查项目（Projects）
 
-挂载项（`knowledge_mounts`）是一组**相对 `knowledge/` 根目录的路径**：可以是文件夹（递归包含其下全部 `.md`）或单个 `.md` 笔记（可省略 `.md` 后缀）。挂载解析由 `KnowledgeStore.resolve_mounts()` 完成：
+挂载项（`knowledge_mounts`）是一组**相对 `knowledge/` 根目录的路径**：可以是文件夹（递归包含其下全部 `.md`）或单个 `.md` 笔记（可省略 `.md` 后缀），例如 `ops/servers`、`sops`、`templates`。挂载解析由 `KnowledgeStore.resolve_mounts()` 完成：
 
 - 去重并保持挂载顺序；不存在或不合法的挂载路径会被优雅跳过，不报错；
 - 文件夹递归收集 `.md` 文件并跳过任何隐藏路径片段；空文件夹不产生上下文；
@@ -92,22 +92,17 @@ src/inno_scout/knowledge/
 - 返回 `KnowledgeMountSummary`：`mounts`（实际解析到的挂载）、`file_count`、`total_chars`、`files`（实际纳入的文件列表）与 `context_markdown`（最终注入上下文）；
 - 可通过 `POST /api/knowledge/preview-context` 在实际挂载前预览注入内容与字符数。
 
-### 巡查项目（Patrol Projects）
+### 巡查项目（Projects）
 
-- `ProjectRecord.knowledge_mounts`（SQLite `projects.knowledge_mounts_json`，旧库自动 `ALTER TABLE` 迁移）保存项目挂载列表；创建/更新项目时可传入 `knowledge_mounts`，并随 `ProjectRecord` 持久化。
+- `ProjectRecord.knowledge_mounts`（SQLite `projects.knowledge_mounts_json`，旧库自动 `ALTER TABLE` 迁移）保存项目挂载列表；创建/更新项目时可传入 `knowledge_mounts`（`POST/PUT /api/projects`），并随 `ProjectRecord` 持久化。
 - 注入位置：
   - **Intake Agent**（`ProjectPlanner.generate_intake_questions`）：在生成信息采集表单时附带「参考知识库」上下文；
   - **Plan Agent**（`ProjectPlanner.generate_plan`）：在定制巡查行程与输出规范时附带同一上下文；
-  - **Patrol Analyzer**（本地采集与远程 Runner 上报两条路径均经 `PatrolRunner` 传入 `extra_context`）：`OpenAIAnalyzer` 在研判 prompt 中加入「项目挂载知识库（服务器信息 / 运维 Runbook / 业务约束）」段落，`MOCK_AI` 规则分析器接受该参数但不消费。
+  - **巡查研判**（本地采集与远程 Runner 上报两条路径均经 `PatrolRunner` 传入 `extra_context`）：`OpenAIAnalyzer` 在研判 prompt 中加入「项目挂载知识库（服务器信息 / 运维 Runbook / 业务约束）」段落，`MOCK_AI` 规则分析器接受该参数但不消费；
+  - **多引擎与沙箱队列**：控制面构造 `ProjectSandboxRequest` 时写入已解析的 `knowledge_context`；`codex` / `claude_code` CLI 引擎在临时工作目录写入 `KNOWLEDGE.md`（Codex 内联 prompt 追加 `===== KNOWLEDGE =====` 段落），Docker 沙箱容器内执行与进程内执行看到相同的知识上下文。
 - 每次执行时实时解析挂载（读取磁盘最新内容），因此更新笔记后无需重启或重新绑定即可生效。
 
-### 合同审查（Contract Reviews）
-
-- `ContractReviewCreateRequest` 与外部 Webhook 请求 `ContractWebhookReviewRequest` 均支持 `knowledge_mounts`；记录持久化在 `contract_reviews.knowledge_mounts_json`（同样支持旧库迁移）。创建审查时由 `ContractReviewService` 解析并随 `ContractReviewRequest.knowledge_context` 传入 Runtime，也写入审计日志与沙箱任务请求。
-- **内置 Runtime**（`builtin`）：`_knowledge_section()` 把知识上下文以「企业知识库参考（合同模板 / 特定条款 / 红线要求）」段落注入分诊、专家与仲裁 Agent 的 prompt；审计步骤记录 `knowledge_context` 注入字符数。
-- **外部 CLI Runtime**（`codex` / `claude_code`）：存在知识上下文时在临时沙箱工作区写入 `KNOWLEDGE.md`，`TASK.md` 的任务步骤中要求同时通读该文件并把模板条款/红线纳入审查依据；Codex 的内联 prompt 也会追加 `===== KNOWLEDGE =====` 段落。
-- **沙箱容器**：`sandbox_job.py` 的请求/结果结构携带 `knowledge_mounts` 与已解析的 `knowledge_context`，保证一次性沙箱容器内执行与进程内执行看到相同的知识上下文。
-- 未挂载或挂载路径不存在时，知识上下文为空，审查行为与之前完全一致。
+更多引擎与沙箱细节见 [多引擎与沙箱队列](./sandbox-engines.md)。
 
 ## API 参考
 
@@ -124,7 +119,7 @@ src/inno_scout/knowledge/
 | `DELETE /api/knowledge/notes` | Query：`path` | `{ "deleted": true }` | 删除笔记 |
 | `POST /api/knowledge/extract` | `{ "filename": "", "content_base64": "", "raw_text": "", "folder": "", "hint": "", "use_ai": true, "target_name": "" }` | `{ note: KnowledgeNote }` | 上传材料并提取为 Markdown 后落盘；`content_base64` 与 `raw_text` 至少提供一个；`folder` 为目标文件夹，`target_name` 可覆盖建议文件名，`hint` 作为 AI 蒸馏提示/标签来源 |
 | `POST /api/knowledge/refine` | `{ "path": "...", "hint": "" }` | `{ note: KnowledgeNote }` | 用 AI 重新蒸馏已有笔记并覆盖保存；mock 模式或失败时保持原文 |
-| `POST /api/knowledge/preview-context` | `{ "mounts": ["运维手册", "合同模板/保密协议.md"] }` | `KnowledgeMountSummary` | 预览挂载解析结果：`mounts`、`file_count`、`total_chars`、`files`、`context_markdown`（默认 24000 字符预算） |
+| `POST /api/knowledge/preview-context` | `{ "mounts": ["ops/servers", "sops/值班规范.md"] }` | `KnowledgeMountSummary` | 预览挂载解析结果：`mounts`、`file_count`、`total_chars`、`files`、`context_markdown`（默认 24000 字符预算） |
 
 ## 当前边界
 
