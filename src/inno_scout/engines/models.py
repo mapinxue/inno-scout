@@ -28,6 +28,7 @@ class EngineRunResult(BaseModel):
     ok: bool
     exit_code: int = -1
     structured: dict[str, Any] | None = None
+    raw_text: str = ""
     final_message: str = ""
     session_id: str = ""
     duration_ms: float = 0.0

@@ -306,6 +306,7 @@ class KnowledgeStore:
         analysis: str,
         updated_at: str = "",
         error: str = "",
+        ai_engine: str = "",
     ) -> Path:
         normalized = _normalize_note_path(rel_path)
         if status not in _VALID_AI_STATUSES:
@@ -314,6 +315,7 @@ class KnowledgeStore:
         meta = {
             "source_note": normalized,
             "ai_status": status,
+            "ai_engine": ai_engine.strip(),
             "ai_updated_at": updated_at,
             "ai_error": error,
         }
@@ -330,6 +332,7 @@ class KnowledgeStore:
                 "ai_analysis": "",
                 "ai_updated_at": "",
                 "ai_error": "",
+                "ai_engine": "",
                 "ai_path": "",
             }
         raw_status = str(meta.get("ai_status") or "").strip()
@@ -346,11 +349,12 @@ class KnowledgeStore:
             "ai_analysis": analysis,
             "ai_updated_at": updated_at,
             "ai_error": str(meta.get("ai_error") or "").strip(),
+            "ai_engine": str(meta.get("ai_engine") or "").strip(),
             "ai_path": f".ai/{normalized}",
         }
 
     def set_ai_status(self, rel_path: str, status: str, *, error: str = "") -> None:
-        """更新 AI 分析状态（保留已有分析正文）。"""
+        """更新 AI 分析状态（保留已有分析正文与引擎记录）。"""
         if status not in _VALID_AI_STATUSES:
             raise ValueError(f"非法的 AI 分析状态: {status}")
         normalized = _normalize_note_path(rel_path)
@@ -368,6 +372,7 @@ class KnowledgeStore:
             analysis=body,
             updated_at=updated_at,
             error=error,
+            ai_engine=str(meta.get("ai_engine") or "").strip(),
         )
 
     def save_ai_analysis(
@@ -377,18 +382,22 @@ class KnowledgeStore:
         *,
         status: str = "ready",
         error: str = "",
+        ai_engine: str = "",
     ) -> KnowledgeNote:
         """写入/更新笔记的 AI 分析 sidecar 并返回最新笔记。"""
         normalized = _normalize_note_path(rel_path)
         target = self._resolve_fs(normalized)
         if not target.is_file():
             raise FileNotFoundError(f"笔记不存在: {normalized}")
+        _sidecar, existing_meta, _body = self._read_sidecar(normalized)
+        effective_engine = ai_engine.strip() or str(existing_meta.get("ai_engine") or "").strip()
         self._write_sidecar(
             normalized,
             status=status,
             analysis=(analysis_md or "").strip(),
             updated_at=_now_iso(),
             error=error,
+            ai_engine=effective_engine,
         )
         return self.get_note(normalized)
 
@@ -489,6 +498,7 @@ class KnowledgeStore:
             ai_analysis=ai["ai_analysis"],
             ai_updated_at=ai["ai_updated_at"],
             ai_error=ai["ai_error"],
+            ai_engine=ai["ai_engine"],
             ai_path=ai["ai_path"],
         )
 

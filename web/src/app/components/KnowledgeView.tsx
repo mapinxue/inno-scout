@@ -1528,6 +1528,7 @@ export function KnowledgeView({ initialTree }: KnowledgeViewProps = {}) {
             ai_analysis: fresh.ai_analysis,
             ai_updated_at: fresh.ai_updated_at,
             ai_error: fresh.ai_error,
+            ai_engine: fresh.ai_engine,
             ai_path: fresh.ai_path,
             ai_extracted: fresh.ai_extracted ?? prev.ai_extracted,
           };
@@ -1751,6 +1752,7 @@ export function KnowledgeView({ initialTree }: KnowledgeViewProps = {}) {
           ai_analysis: updated.ai_analysis ?? prev.ai_analysis,
           ai_updated_at: updated.ai_updated_at ?? prev.ai_updated_at,
           ai_error: updated.ai_error,
+          ai_engine: updated.ai_engine ?? prev.ai_engine,
           ai_path: updated.ai_path ?? prev.ai_path,
         };
       });
@@ -1792,6 +1794,7 @@ export function KnowledgeView({ initialTree }: KnowledgeViewProps = {}) {
           ai_status: saved.ai_status ?? prev.ai_status,
           ai_updated_at: saved.ai_updated_at ?? prev.ai_updated_at,
           ai_error: saved.ai_error,
+          ai_engine: saved.ai_engine ?? prev.ai_engine,
           ai_path: saved.ai_path ?? prev.ai_path,
           ai_extracted: saved.ai_extracted ?? prev.ai_extracted,
         };
@@ -2652,6 +2655,15 @@ export function KnowledgeView({ initialTree }: KnowledgeViewProps = {}) {
                               ? "未提炼"
                               : "Idle"}
                     </Badge>
+                    {note.ai_engine && (
+                      <Badge
+                        variant="outline"
+                        className="px-1.5 py-0 text-[10px] font-normal text-slate-500"
+                        title={isZh ? `生成引擎：${note.ai_engine}` : `Engine: ${note.ai_engine}`}
+                      >
+                        {note.ai_engine}
+                      </Badge>
+                    )}
 
                     <div className="ml-auto flex items-center gap-1">
                       <Tabs

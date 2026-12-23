@@ -35,6 +35,7 @@ export interface KnowledgeNote {
   ai_analysis?: string;
   ai_updated_at?: string;
   ai_error?: string;
+  ai_engine?: string;
   ai_path?: string;
 }
 

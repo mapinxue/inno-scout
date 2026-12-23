@@ -197,6 +197,114 @@ class CodexEngine:
         cmd.append(prompt)
         return cmd
 
+    def build_text_command(
+        self,
+        *,
+        workdir: Path,
+        last_message_path: Path,
+        prompt: str,
+    ) -> list[str]:
+        """构造不带 `--output-schema` 的自由文本执行命令（用于 Markdown 蒸馏）。"""
+        binary = self.resolve_binary() or "codex"
+        cmd = [
+            binary,
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "-s",
+            self.sandbox,
+            "-C",
+            str(workdir),
+        ]
+        if self.base_url:
+            cmd += [
+                "-c",
+                "model_provider=inno_custom",
+                "-c",
+                "model_providers.inno_custom.name=inno_custom",
+                "-c",
+                f"model_providers.inno_custom.base_url={self.base_url}",
+                "-c",
+                "model_providers.inno_custom.env_key=OPENAI_API_KEY",
+                "-c",
+                f"model_providers.inno_custom.wire_api={self.wire_api or 'responses'}",
+            ]
+        cmd += ["-o", str(last_message_path)]
+        if self.model:
+            cmd += ["-m", self.model]
+        cmd.append(prompt)
+        return cmd
+
+    async def run(
+        self,
+        *,
+        prompt: str,
+        workspace: Path,
+        timeout_seconds: float | None = None,
+    ) -> EngineRunResult:
+        """自由文本模式：执行 prompt 并返回模型原始 Markdown 文本（`raw_text`）。"""
+        binary = self.resolve_binary()
+        if not binary:
+            return EngineRunResult(
+                kind=self.kind.value,
+                ok=False,
+                error="未找到 codex CLI：请安装 @openai/codex（npm i -g @openai/codex）并确认 PATH / 镜像内可用",
+            )
+
+        workdir = Path(workspace).resolve()
+        workdir.mkdir(parents=True, exist_ok=True)
+        engine_dir = workdir / ".inno-scout"
+        engine_dir.mkdir(parents=True, exist_ok=True)
+        last_message_path = engine_dir / "last_message.md"
+
+        effective_timeout = float(timeout_seconds or self.timeout_seconds)
+        cmd = self.build_text_command(
+            workdir=workdir,
+            last_message_path=last_message_path,
+            prompt=prompt,
+        )
+        res = await run_cli_process(
+            cmd,
+            cwd=workdir,
+            extra_env=self.build_extra_env(),
+            timeout_seconds=effective_timeout,
+        )
+
+        events, thread_id, final_message, usage, model = parse_codex_jsonl(res.stdout)
+        completed = any(e.get("type") == "turn.completed" for e in events)
+
+        error: str | None = None
+        if res.timed_out:
+            error = f"codex exec 超时（>{effective_timeout:.0f}s），已终止进程树"
+        elif res.exit_code != 0:
+            error = f"codex exec 退出码 {res.exit_code}: {_tail(res.stderr) or final_message or 'no output'}"
+        elif not completed:
+            error = "codex exec 未正常完成（无 turn.completed 事件）"
+
+        raw_text = ""
+        if last_message_path.exists():
+            raw_text = last_message_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw_text:
+            raw_text = (final_message or "").strip()
+        if error is None and not raw_text:
+            error = "codex 未返回文本内容"
+
+        return EngineRunResult(
+            kind=self.kind.value,
+            ok=error is None,
+            exit_code=res.exit_code,
+            raw_text=raw_text,
+            final_message=final_message,
+            session_id=thread_id,
+            duration_ms=res.duration_ms,
+            timed_out=res.timed_out,
+            error=error,
+            usage=usage,
+            model=model,
+            events=events,
+            stderr_tail=_tail(res.stderr),
+        )
+
     async def run_structured(
         self,
         *,

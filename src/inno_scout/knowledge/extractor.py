@@ -1,24 +1,31 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from inno_scout.ai import build_chat_model
+from inno_scout.ai import ModelConfig, ModelConfigStore, build_chat_model
 from inno_scout.config import AppSettings
+from inno_scout.engines import ClaudeCodeEngine, CodexEngine, create_cli_engine
 from inno_scout.knowledge.store import (
     normalize_metadata,
     render_frontmatter,
     split_frontmatter,
 )
+
+logger = logging.getLogger(__name__)
+
+# 知识蒸馏（AI 分析 / 提取 / 重新提炼）统一引擎优先级：codex -> claude_code -> builtin -> deterministic
+DEFAULT_DISTILL_ENGINE_ORDER: tuple[str, ...] = ("codex", "claude_code", "builtin")
 
 PLAIN_TEXT_SUFFIXES = {
     ".md",
@@ -336,6 +343,141 @@ def _strip_code_fence(text: str) -> str:
     return stripped
 
 
+def resolve_model_config(
+    settings: AppSettings,
+    model_config: ModelConfig | None = None,
+) -> ModelConfig:
+    """解析统一模型配置（显式注入优先，否则读取 SQLite + .env 回退）。"""
+    if model_config is not None:
+        return model_config
+    return ModelConfigStore(settings.state_db_path).resolve(settings)
+
+
+def _apply_model_config(settings: AppSettings, cfg: ModelConfig) -> AppSettings:
+    """把统一模型配置叠加到 AppSettings（builtin / codex / claude_code 共用）。"""
+    return settings.model_copy(
+        update={
+            "llm_base_url": cfg.openai_base_url.strip() or settings.llm_base_url,
+            "llm_api_key": cfg.openai_api_key.strip() or settings.llm_api_key,
+            "llm_model": cfg.openai_model.strip() or settings.llm_model,
+            "codex_model": cfg.openai_model.strip() or settings.codex_model,
+            "claude_model": cfg.effective_anthropic_model or settings.claude_model,
+        }
+    )
+
+
+def resolve_distill_candidates(
+    settings: AppSettings,
+    model_config: ModelConfig | None = None,
+) -> list[str]:
+    """按 codex -> claude_code -> builtin 的严格优先级返回可用蒸馏引擎列表。"""
+    cfg = resolve_model_config(settings, model_config)
+    candidates: list[str] = []
+    for kind in DEFAULT_DISTILL_ENGINE_ORDER:
+        if kind == "codex":
+            has_credentials = bool(
+                cfg.openai_api_key.strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+            )
+            if has_credentials and CodexEngine().resolve_binary():
+                candidates.append(kind)
+        elif kind == "claude_code":
+            has_token = bool(cfg.effective_anthropic_token)
+            has_endpoint = bool(
+                cfg.anthropic_base_url.strip()
+                or os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+                or os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+            )
+            if has_token and has_endpoint and ClaudeCodeEngine().resolve_binary():
+                candidates.append(kind)
+        elif kind == "builtin":
+            if bool(cfg.openai_api_key.strip() or settings.llm_api_key.strip()):
+                candidates.append(kind)
+    return candidates
+
+
+async def _run_cli_distill(
+    engine_kind: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    cfg: ModelConfig,
+    settings: AppSettings,
+    source_text: str,
+) -> str:
+    """用 CLI 引擎（codex / claude_code）执行一次 Markdown 蒸馏并返回原始文本。"""
+    if engine_kind == "codex":
+        model = cfg.openai_model.strip() or settings.codex_model.strip()
+        base_url = cfg.openai_base_url.strip()
+        api_key = cfg.openai_api_key.strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+        wire_api = cfg.codex_wire_api
+    elif engine_kind == "claude_code":
+        model = cfg.effective_anthropic_model or settings.claude_model.strip()
+        base_url = cfg.anthropic_base_url.strip()
+        api_key = cfg.effective_anthropic_token or os.environ.get(
+            "ANTHROPIC_AUTH_TOKEN", ""
+        ).strip()
+        wire_api = "responses"
+    else:
+        raise ValueError(f"不支持的 CLI 蒸馏引擎: {engine_kind}")
+
+    cli_engine = create_cli_engine(
+        engine_kind,
+        model=model,
+        timeout_seconds=min(float(settings.engine_timeout_seconds), 180.0),
+        base_url=base_url,
+        api_key=api_key,
+        wire_api=wire_api,
+    )
+    prompt = f"{system_prompt.strip()}\n\n{user_prompt.strip()}"
+    with tempfile.TemporaryDirectory(prefix=f"inno-scout-distill-{engine_kind}-") as tmp_dir:
+        workspace = Path(tmp_dir)
+        (workspace / "SOURCE.md").write_text(source_text, encoding="utf-8")
+        result = await cli_engine.run(
+            prompt=prompt,
+            workspace=workspace,
+            timeout_seconds=min(float(settings.engine_timeout_seconds), 180.0),
+        )
+    if not result.ok:
+        raise ValueError(result.error or f"{engine_kind} 引擎执行失败")
+    output = _strip_code_fence(result.raw_text)
+    if not output.strip():
+        raise ValueError(f"{engine_kind} 引擎返回内容为空")
+    return output.strip()
+
+
+async def _run_distill_cascade(
+    *,
+    candidates: list[str],
+    system_prompt: str,
+    user_prompt: str,
+    cfg: ModelConfig,
+    settings: AppSettings,
+    source_text: str,
+    builtin_runner: Callable[[], Awaitable[str]],
+    label: str,
+) -> tuple[str, str]:
+    """依次尝试候选引擎，首个返回非空 Markdown 的引擎胜出；全部失败返回 ("", "deterministic")。"""
+    for kind in candidates:
+        try:
+            if kind == "builtin":
+                output = _strip_code_fence(await builtin_runner())
+            else:
+                output = await _run_cli_distill(
+                    kind,
+                    system_prompt,
+                    user_prompt,
+                    cfg=cfg,
+                    settings=settings,
+                    source_text=source_text,
+                )
+            if output.strip():
+                return output.strip(), kind
+            raise ValueError(f"{kind} 引擎返回内容为空")
+        except Exception as exc:  # noqa: BLE001 - 单引擎失败时级联降级到下一个引擎
+            logger.warning("知识蒸馏引擎 %s 失败（%s），尝试下一个候选: %s", kind, label, exc)
+    return "", "deterministic"
+
+
 def _derive_key_points(text: str, limit: int = 8) -> list[str]:
     points: list[str] = []
     seen: set[str] = set()
@@ -640,15 +782,38 @@ async def _llm_ai_analysis(
     return raw_output.strip()
 
 
-async def generate_ai_analysis(
+def _ai_analysis_user_prompt(
+    *,
+    filename: str,
+    title: str,
+    hint: str,
+    source_text: str,
+) -> str:
+    return "\n".join(
+        [
+            f"来源文件名：{filename or '(未知)'}",
+            f"文档标题：{title}",
+            f"用户提示：{hint.strip() or '（无）'}",
+            "",
+            "原始 Markdown 全文：",
+            source_text.strip(),
+        ]
+    )
+
+
+async def generate_ai_analysis_with_engine(
     filename: str,
     original_md: str,
     hint: str = "",
     *,
     settings: AppSettings | None = None,
     mock_ai: bool = False,
-) -> str:
-    """为原始 Markdown 生成结构化 AI 分析；未配置 LLM 时使用确定性兜底。"""
+    model_config: ModelConfig | None = None,
+) -> tuple[str, str]:
+    """生成结构化 AI 分析，返回 (markdown, engine_used)。
+
+    引擎优先级：codex -> claude_code -> builtin(PydanticAI) -> deterministic。
+    """
     meta, body = split_frontmatter(original_md or "")
     source_text = body.strip() or (original_md or "").strip()
     if not source_text:
@@ -656,20 +821,65 @@ async def generate_ai_analysis(
     title = str(meta.get("title") or "").strip() or _default_title(filename)
 
     current = settings or AppSettings()
-    is_mock = (
-        mock_ai
-        or bool(getattr(current, "mock_ai", False))
-        or not bool(current.llm_api_key.strip())
+    if mock_ai or bool(getattr(current, "mock_ai", False)):
+        return (
+            deterministic_ai_analysis(source_text, filename=filename, title=title, hint=hint),
+            "deterministic",
+        )
+
+    cfg = resolve_model_config(current, model_config)
+    effective = _apply_model_config(current, cfg)
+    candidates = resolve_distill_candidates(current, cfg)
+    user_prompt = _ai_analysis_user_prompt(
+        filename=filename, title=title, hint=hint, source_text=source_text
     )
-    if is_mock:
-        return deterministic_ai_analysis(source_text, filename=filename, title=title, hint=hint)
-    return await _llm_ai_analysis(
-        source_text,
-        filename=filename,
-        title=title,
-        hint=hint,
+
+    async def _builtin() -> str:
+        return await _llm_ai_analysis(
+            source_text,
+            filename=filename,
+            title=title,
+            hint=hint,
+            settings=effective,
+        )
+
+    output, engine = await _run_distill_cascade(
+        candidates=candidates,
+        system_prompt=AI_ANALYSIS_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        cfg=cfg,
         settings=current,
+        source_text=source_text,
+        builtin_runner=_builtin,
+        label="ai_analysis",
     )
+    if output:
+        return output, engine
+    return (
+        deterministic_ai_analysis(source_text, filename=filename, title=title, hint=hint),
+        "deterministic",
+    )
+
+
+async def generate_ai_analysis(
+    filename: str,
+    original_md: str,
+    hint: str = "",
+    *,
+    settings: AppSettings | None = None,
+    mock_ai: bool = False,
+    model_config: ModelConfig | None = None,
+) -> str:
+    """为原始 Markdown 生成结构化 AI 分析；未配置引擎时使用确定性兜底。"""
+    markdown, _engine = await generate_ai_analysis_with_engine(
+        filename,
+        original_md,
+        hint,
+        settings=settings,
+        mock_ai=mock_ai,
+        model_config=model_config,
+    )
+    return markdown
 
 
 class KnowledgeExtractor:
@@ -681,28 +891,33 @@ class KnowledgeExtractor:
         *,
         mock_ai: bool = False,
         settings_provider: Callable[[], AppSettings] | None = None,
+        model_config: ModelConfig | None = None,
     ) -> None:
         self.settings = settings
         self.mock_ai = mock_ai
         self._settings_provider = settings_provider
+        self._model_config = model_config
         self._agent: Any = None
         self._agent_key: tuple[str, str, str, float] | None = None
 
     def _effective_settings(self) -> AppSettings:
         if self._settings_provider is not None:
             try:
-                return self._settings_provider()
+                current = self._settings_provider()
             except Exception:  # noqa: BLE001 - 动态解析失败时回退到初始配置
-                return self.settings
-        return self.settings
+                current = self.settings
+        else:
+            current = self.settings
+        if self._model_config is not None:
+            current = _apply_model_config(current, self._model_config)
+        return current
+
+    def _resolve_model_config(self, settings: AppSettings) -> ModelConfig:
+        return resolve_model_config(settings, self._model_config)
 
     def _is_mock(self, settings: AppSettings | None = None) -> bool:
         current = settings or self._effective_settings()
-        return (
-            self.mock_ai
-            or bool(getattr(current, "mock_ai", False))
-            or not bool(current.llm_api_key.strip())
-        )
+        return self.mock_ai or bool(getattr(current, "mock_ai", False))
 
     # --- raw text extraction ---
 
@@ -992,11 +1207,28 @@ class KnowledgeExtractor:
             "已有 Markdown 笔记（请在保留事实的基础上重新蒸馏优化）：" if existing else "原始材料：",
             source_text.strip(),
         ]
-        result = await self._get_agent().run("\n".join(prompt_lines))
-        raw_output = _strip_code_fence(str(result.output or ""))
-        if not raw_output.strip():
-            raise ValueError("LLM 返回内容为空")
-        return raw_output
+        user_prompt = "\n".join(prompt_lines)
+        current = self._effective_settings()
+        cfg = self._resolve_model_config(current)
+        candidates = resolve_distill_candidates(current, cfg)
+
+        async def _builtin() -> str:
+            result = await self._get_agent().run(user_prompt)
+            return str(result.output or "")
+
+        output, _engine = await _run_distill_cascade(
+            candidates=candidates,
+            system_prompt=KNOWLEDGE_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            cfg=cfg,
+            settings=current,
+            source_text=source_text,
+            builtin_runner=_builtin,
+            label="extract_refine",
+        )
+        if not output:
+            raise RuntimeError("没有可用的知识蒸馏引擎（codex / claude_code / builtin 均不可用或失败）")
+        return output
 
     def _finalize_ai_markdown(
         self,

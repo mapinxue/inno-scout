@@ -44,6 +44,7 @@ class KnowledgeNote(BaseModel):
     ai_analysis: str = ""
     ai_updated_at: str = ""
     ai_error: str = ""
+    ai_engine: str = ""  # 生成该分析的引擎：codex / claude_code / builtin / deterministic
     ai_path: str = ""  # 相对路径，如 .ai/ops/prod.md（存在分析时）
 
 

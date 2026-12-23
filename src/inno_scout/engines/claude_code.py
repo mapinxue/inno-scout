@@ -129,6 +129,105 @@ class ClaudeCodeEngine:
             cmd += ["--model", self.model]
         return cmd
 
+    def build_text_command(self, *, prompt: str) -> list[str]:
+        """构造不带 `--json-schema` 的自由文本执行命令（用于 Markdown 蒸馏）。"""
+        binary = self.resolve_binary() or "claude"
+        cmd = [
+            binary,
+            "-p",
+            prompt,
+            "--bare",
+            "--output-format",
+            "json",
+        ]
+        if self.model:
+            cmd += ["--model", self.model]
+        return cmd
+
+    async def run(
+        self,
+        *,
+        prompt: str,
+        workspace: Path,
+        timeout_seconds: float | None = None,
+    ) -> EngineRunResult:
+        """自由文本模式：执行 prompt 并返回模型原始 Markdown 文本（`raw_text`）。"""
+        binary = self.resolve_binary()
+        if not binary:
+            return EngineRunResult(
+                kind=self.kind.value,
+                ok=False,
+                error="未找到 claude CLI：请安装 @anthropic-ai/claude-code（npm i -g @anthropic-ai/claude-code）并确认 PATH / 镜像内可用",
+            )
+
+        workdir = Path(workspace).resolve()
+        workdir.mkdir(parents=True, exist_ok=True)
+        effective_timeout = float(timeout_seconds or self.timeout_seconds)
+        cmd = self.build_text_command(prompt=prompt)
+        res = await run_cli_process(
+            cmd,
+            cwd=workdir,
+            env=self.build_env(),
+            extra_env=self.build_extra_env(),
+            timeout_seconds=effective_timeout,
+        )
+
+        payload = parse_claude_output(res.stdout)
+        error: str | None = None
+        raw_text = ""
+        session_id = ""
+        usage: dict[str, Any] = {}
+        cost_usd: float | None = None
+        model = ""
+        events: list[dict[str, Any]] = []
+
+        if res.timed_out:
+            error = f"claude -p 超时（>{effective_timeout:.0f}s），已终止进程树"
+        elif payload is None:
+            error = f"claude -p 未返回 JSON: {_tail(res.stdout) or _tail(res.stderr) or 'no output'}"
+        else:
+            raw_text = str(payload.get("result", "") or "").strip()
+            session_id = str(payload.get("session_id", "") or "")
+            raw_cost = payload.get("total_cost_usd")
+            cost_usd = float(raw_cost) if isinstance(raw_cost, (int, float)) else None
+            raw_usage = payload.get("usage")
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
+            model_usage = payload.get("modelUsage")
+            if isinstance(model_usage, dict) and model_usage:
+                model = next(iter(model_usage.keys()))
+            events.append(
+                {
+                    "type": str(payload.get("type", "result")),
+                    "subtype": str(payload.get("subtype", "")),
+                    "num_turns": payload.get("num_turns"),
+                    "stop_reason": payload.get("stop_reason"),
+                    "is_error": bool(payload.get("is_error")),
+                }
+            )
+            if payload.get("is_error"):
+                error = f"claude 返回错误: {_tail(raw_text) or _tail(res.stderr) or 'is_error=true'}"
+            elif res.exit_code != 0:
+                error = f"claude -p 退出码 {res.exit_code}: {_tail(res.stderr) or _tail(raw_text)}"
+            elif not raw_text:
+                error = "claude 未返回文本内容"
+
+        return EngineRunResult(
+            kind=self.kind.value,
+            ok=error is None,
+            exit_code=res.exit_code,
+            raw_text=raw_text,
+            final_message=raw_text,
+            session_id=session_id,
+            duration_ms=res.duration_ms,
+            timed_out=res.timed_out,
+            error=error,
+            usage=usage,
+            model=model,
+            cost_usd=cost_usd,
+            events=events,
+            stderr_tail=_tail(res.stderr),
+        )
+
     async def run_structured(
         self,
         *,

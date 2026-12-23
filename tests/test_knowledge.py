@@ -344,9 +344,21 @@ class _FakeAgent:
         return _Result()
 
 
-async def test_extractor_ai_distill_and_fallback() -> None:
+async def test_extractor_ai_distill_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from inno_scout.ai import ModelConfig
+    from inno_scout.knowledge import extractor as extractor_module
+
+    monkeypatch.setattr(
+        extractor_module,
+        "resolve_distill_candidates",
+        lambda settings, model_config=None: ["builtin"],
+    )
     settings = AppSettings(llm_api_key="sk-test", mock_ai=False)
-    extractor = KnowledgeExtractor(settings, mock_ai=False)
+    extractor = KnowledgeExtractor(
+        settings,
+        mock_ai=False,
+        model_config=ModelConfig(openai_api_key="sk-test"),
+    )
     fake = _FakeAgent(
         output=(
             "```markdown\n"
@@ -413,6 +425,177 @@ def test_deterministic_markdown_helper() -> None:
     assert meta["title"] == "contract-template"
     assert "## 摘要" in body
     assert "预付款不超过 30%" in body
+
+
+# ---------------------------------------------------------------------------
+# Distillation engine cascade: codex -> claude_code -> builtin -> deterministic
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_distill_candidates_priority_and_availability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inno_scout.ai import ModelConfig
+    from inno_scout.engines import ClaudeCodeEngine, CodexEngine
+    from inno_scout.knowledge.extractor import resolve_distill_candidates
+
+    monkeypatch.setattr(CodexEngine, "resolve_binary", lambda self: "/usr/bin/codex")
+    monkeypatch.setattr(ClaudeCodeEngine, "resolve_binary", lambda self: "/usr/bin/claude")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+
+    settings = AppSettings(llm_api_key="sk-test", state_db_path=Path("/tmp/unused-state.db"))
+    all_configured = ModelConfig(
+        openai_api_key="sk-test",
+        openai_base_url="https://api.openai.com/v1",
+        openai_model="gpt-test",
+        anthropic_auth_token="tok-test",
+        anthropic_base_url="https://api.anthropic.com",
+        anthropic_model="claude-test",
+    )
+    assert resolve_distill_candidates(settings, all_configured) == [
+        "codex",
+        "claude_code",
+        "builtin",
+    ]
+
+    # 未配置 Anthropic（关闭复用 OpenAI key）时跳过 claude_code
+    no_anthropic = ModelConfig(
+        openai_api_key="sk-test",
+        reuse_openai_key_for_anthropic=False,
+    )
+    assert resolve_distill_candidates(settings, no_anthropic) == ["codex", "builtin"]
+
+    # CLI 均不可用时只保留 builtin
+    monkeypatch.setattr(CodexEngine, "resolve_binary", lambda self: None)
+    monkeypatch.setattr(ClaudeCodeEngine, "resolve_binary", lambda self: None)
+    assert resolve_distill_candidates(settings, all_configured) == ["builtin"]
+
+
+async def test_generate_ai_analysis_cascade_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inno_scout.ai import ModelConfig
+    from inno_scout.engines import ClaudeCodeEngine, CodexEngine
+    from inno_scout.knowledge import extractor as extractor_module
+    from inno_scout.knowledge.extractor import generate_ai_analysis_with_engine
+
+    monkeypatch.setattr(CodexEngine, "resolve_binary", lambda self: "/usr/bin/codex")
+    monkeypatch.setattr(ClaudeCodeEngine, "resolve_binary", lambda self: "/usr/bin/claude")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+
+    settings = AppSettings(
+        llm_api_key="sk-test",
+        mock_ai=False,
+        state_db_path=Path("/tmp/unused-state.db"),
+    )
+    cfg = ModelConfig(
+        openai_api_key="sk-test",
+        anthropic_auth_token="tok-test",
+        anthropic_base_url="https://api.anthropic.com",
+    )
+    source = "---\ntitle: 运维手册\n---\n\norder-api 部署在 10.0.0.8。"
+
+    calls: list[str] = []
+
+    async def _fake_cli(engine_kind: str, *args: Any, **kwargs: Any) -> str:
+        calls.append(engine_kind)
+        if engine_kind == "codex":
+            raise RuntimeError("codex boom")
+        return "## 核心要点摘要\n\n- claude 生成"
+
+    monkeypatch.setattr(extractor_module, "_run_cli_distill", _fake_cli)
+
+    output, engine = await generate_ai_analysis_with_engine(
+        "ops.md", source, model_config=cfg, settings=settings
+    )
+    assert engine == "claude_code"
+    assert calls == ["codex", "claude_code"]
+    assert "claude 生成" in output
+
+    # 两个 CLI 都失败 -> 级联到 builtin
+    calls.clear()
+
+    async def _fail_all_cli(engine_kind: str, *args: Any, **kwargs: Any) -> str:
+        calls.append(engine_kind)
+        raise RuntimeError(f"{engine_kind} boom")
+
+    async def _fake_builtin(*args: Any, **kwargs: Any) -> str:
+        calls.append("builtin")
+        return "## 核心要点摘要\n\n- builtin 生成"
+
+    monkeypatch.setattr(extractor_module, "_run_cli_distill", _fail_all_cli)
+    monkeypatch.setattr(extractor_module, "_llm_ai_analysis", _fake_builtin)
+    output, engine = await generate_ai_analysis_with_engine(
+        "ops.md", source, model_config=cfg, settings=settings
+    )
+    assert engine == "builtin"
+    assert calls == ["codex", "claude_code", "builtin"]
+    assert "builtin 生成" in output
+
+    # 全部失败 -> 确定性兜底
+    async def _fail_builtin(*args: Any, **kwargs: Any) -> str:
+        raise RuntimeError("builtin boom")
+
+    monkeypatch.setattr(extractor_module, "_llm_ai_analysis", _fail_builtin)
+    output, engine = await generate_ai_analysis_with_engine(
+        "ops.md", source, model_config=cfg, settings=settings
+    )
+    assert engine == "deterministic"
+    assert "## 核心要点摘要" in output
+
+    # mock_ai 直接确定性兜底
+    output, engine = await generate_ai_analysis_with_engine(
+        "ops.md", source, mock_ai=True, model_config=cfg, settings=settings
+    )
+    assert engine == "deterministic"
+    assert "## 核心要点摘要" in output
+
+
+async def test_extractor_distill_cascade_uses_cli_when_codex_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inno_scout.ai import ModelConfig
+    from inno_scout.engines import ClaudeCodeEngine, CodexEngine
+    from inno_scout.knowledge import extractor as extractor_module
+
+    monkeypatch.setattr(CodexEngine, "resolve_binary", lambda self: "/usr/bin/codex")
+    monkeypatch.setattr(ClaudeCodeEngine, "resolve_binary", lambda self: "/usr/bin/claude")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+
+    seen: list[str] = []
+
+    async def _fake_cli(engine_kind: str, system_prompt: str, user_prompt: str, **kwargs: Any) -> str:
+        seen.append(engine_kind)
+        if engine_kind == "codex":
+            raise RuntimeError("codex boom")
+        return "---\ntitle: CLI 提炼\ntags: [ops]\n---\n\n## 核心摘要\n\nclaude_code 生成。"
+
+    monkeypatch.setattr(extractor_module, "_run_cli_distill", _fake_cli)
+    settings = AppSettings(llm_api_key="sk-test", mock_ai=False)
+    extractor = KnowledgeExtractor(
+        settings,
+        mock_ai=False,
+        model_config=ModelConfig(
+            openai_api_key="sk-test",
+            anthropic_auth_token="tok-test",
+            anthropic_base_url="https://api.anthropic.com",
+        ),
+    )
+    slug, markdown = await extractor.extract_to_markdown(
+        "servers.txt", raw_text="order-api 部署在 10.0.0.8"
+    )
+    assert slug == "servers.md"
+    assert seen == ["codex", "claude_code"]
+    meta, body = split_frontmatter(markdown)
+    assert meta["title"] == "CLI 提炼"
+    assert meta["ai_extracted"] is True
+    assert "claude_code 生成" in body
 
 
 # ---------------------------------------------------------------------------
@@ -1051,4 +1234,59 @@ def test_store_sidecar_kept_in_sync_on_rename_and_delete_folder(tmp_path: Path) 
     store.delete_folder("infra", recursive=True)
     assert not (store.root_dir / ".ai/infra").exists()
     assert store.get_ai_analysis("infra/prod-v2.md")["ai_status"] == "idle"
+
+
+def test_store_ai_engine_persisted_in_sidecar_frontmatter(tmp_path: Path) -> None:
+    store = KnowledgeStore(tmp_path / "vault")
+    store.save_note("ops/prod.md", "# prod\n\n10.0.0.8")
+
+    note = store.save_ai_analysis("ops/prod.md", "## 核心要点摘要\n\n- prod 分析", ai_engine="codex")
+    assert note.ai_engine == "codex"
+    sidecar = store.root_dir / ".ai/ops/prod.md"
+    meta, _body = split_frontmatter(sidecar.read_text(encoding="utf-8"))
+    assert meta["ai_engine"] == "codex"
+    assert meta["ai_status"] == "ready"
+    assert store.get_note("ops/prod.md").ai_engine == "codex"
+
+    # 状态更新保留已有 ai_engine
+    store.set_ai_status("ops/prod.md", "running")
+    assert store.get_note("ops/prod.md").ai_engine == "codex"
+
+    # 未显式传入 ai_engine 时保留已有值
+    store.save_ai_analysis("ops/prod.md", "## 核心要点摘要\n\n- 新分析")
+    assert store.get_note("ops/prod.md").ai_engine == "codex"
+
+
+def test_knowledge_api_exposes_ai_engine(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _login(client)
+        resp = client.post(
+            "/api/knowledge/extract",
+            json={
+                "filename": "runbook.txt",
+                "raw_text": "生产服务器 10.0.0.8 运行 order-api。\n红线：禁止直接修改生产数据库。",
+                "folder": "ops",
+                "target_name": "runbook",
+            },
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        ready = _wait_for_ai(client, headers, "ops/runbook.md")
+        assert ready["ai_status"] == "ready"
+        assert ready["ai_engine"] == "deterministic"
+
+        fetched = client.get(
+            "/api/knowledge/notes", params={"path": "ops/runbook.md"}, headers=headers
+        )
+        assert fetched.status_code == 200
+        assert fetched.json()["note"]["ai_engine"] == "deterministic"
+
+        sidecar = (
+            app.state.runtime.knowledge_store.root_dir / ".ai/ops/runbook.md"
+        ).read_text(encoding="utf-8")
+        meta, _body = split_frontmatter(sidecar)
+        assert meta["ai_engine"] == "deterministic"
 

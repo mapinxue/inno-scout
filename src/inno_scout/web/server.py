@@ -31,7 +31,7 @@ from inno_scout.knowledge import (
     KnowledgeExtractor,
     KnowledgeStore,
     convert_to_original_markdown,
-    generate_ai_analysis,
+    generate_ai_analysis_with_engine,
     is_supported_filename,
 )
 from inno_scout.models import Observation
@@ -1531,14 +1531,17 @@ def create_app(
         store = runtime.knowledge_store
         try:
             note = store.get_note(note_path)
-            analysis = await generate_ai_analysis(
+            analysis, engine_used = await generate_ai_analysis_with_engine(
                 note.source_filename or note.name,
                 note.body or note.content,
                 hint,
                 settings=effective_settings(),
                 mock_ai=mock_ai or runtime.knowledge_extractor.mock_ai,
+                model_config=model_config_store.resolve(app_settings),
             )
-            store.save_ai_analysis(note_path, analysis, status="ready")
+            store.save_ai_analysis(
+                note_path, analysis, status="ready", ai_engine=engine_used
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 后台任务失败写入 failed 状态
