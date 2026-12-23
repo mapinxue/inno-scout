@@ -340,6 +340,23 @@ export function ProjectDetailClient({
             <Badge variant="outline" className="font-mono text-[10px]">
               {engineLabel(engine, isZh)}
             </Badge>
+            {project.execution_mode === "standby" ? (
+              <Badge
+                variant="outline"
+                className="gap-1 border-emerald-200 bg-emerald-50 text-[10.5px] text-emerald-700"
+              >
+                <Radio className="h-3 w-3" />
+                {isZh ? "守候" : "Standby"}
+              </Badge>
+            ) : (
+              <Badge
+                variant="outline"
+                className="gap-1 border-blue-200 bg-blue-50 text-[10.5px] text-blue-700"
+              >
+                <Radio className="h-3 w-3" />
+                {isZh ? "巡查" : "Patrol"}
+              </Badge>
+            )}
           </div>
           <p className="mt-1 line-clamp-2 max-w-3xl text-xs leading-relaxed text-muted-foreground">
             {project.goal ||
@@ -371,6 +388,7 @@ export function ProjectDetailClient({
           </div>
         </div>
 
+        {project.execution_mode !== "standby" && (
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-2 rounded-md border border-border bg-white px-2.5 py-1.5">
             <Switch
@@ -430,6 +448,7 @@ export function ProjectDetailClient({
                 : "Run Now"}
           </Button>
         </div>
+        )}
       </div>
 
       {errorMsg && (

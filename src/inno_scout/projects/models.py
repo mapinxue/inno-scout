@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -83,6 +83,9 @@ class ProjectRecord(BaseModel):
     knowledge_mounts: list[str] = Field(default_factory=list)
     plugin_mounts: list[int] = Field(default_factory=list)
     runtime_engine: str = "builtin"  # builtin | codex | claude_code
+    execution_mode: Literal["patrol", "standby"] = "patrol"
+    # 守候模式 API Key 仅暴露前缀（完整明文只在生成/轮换时返回一次，库中只存 SHA-256 哈希）
+    standby_api_key_prefix: str = ""
     runner_id: int | None = None
     last_run_at: datetime | None = None
     next_run_at: datetime | None = None

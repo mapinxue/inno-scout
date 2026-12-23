@@ -7,27 +7,33 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
+from pydantic_ai import Agent
 
-from inno_scout.ai import ModelConfig, ModelConfigStore
+from inno_scout.ai import ModelConfig, ModelConfigStore, build_chat_model
 from inno_scout.analyzer import BaseAnalyzer, MockAnalyzer, OpenAIAnalyzer
 from inno_scout.collectors import DEFAULT_COLLECTORS
 from inno_scout.config import AppSettings, PatrolConfig
 from inno_scout.engines import CLI_ENGINE_KINDS, create_cli_engine
 from inno_scout.engines.proc import run_cli_process
 from inno_scout.knowledge import KnowledgeStore
+from inno_scout.knowledge.tools import register_knowledge_tools
 from inno_scout.models import Observation, PatrolReport
 from inno_scout.plugins import PluginStore
 from inno_scout.plugins.skills import (
     build_plugin_skill_manifest,
     materialize_mounted_skills,
+    register_plugin_skill_tools,
     resolve_mounted_plugins,
 )
+from inno_scout.projects.models import ProjectRecord
 
 VALID_RUNTIME_ENGINES: tuple[str, ...] = ("builtin", *CLI_ENGINE_KINDS)
 
@@ -85,6 +91,300 @@ class ProjectSandboxRequest(BaseModel):
     plugin_mounts: list[int] = Field(default_factory=list)
     dry_run: bool = False
     observations: list[dict[str, Any]] | None = None
+
+
+class StandbyInvokeRequest(BaseModel):
+    """一次守候模式外部调用请求（POST /api/projects/{id}/invoke）。"""
+
+    input: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+    context: str = ""
+
+
+STANDBY_SYSTEM_PROMPT = """你是项目「守候模式」AI Agent，按项目目标处理外部系统实时提交的请求。
+你会收到调用方的 input（文本指令 / 问题）、payload（结构化业务数据）与 context（补充背景），以及项目目标。
+当项目挂载了知识库时，你只会看到一份轻量参考清单（文档路径 + 20-80 字简介），不会自动看到全文；
+请根据简介判断相关性后，使用 list_mounted_knowledge / search_mounted_knowledge / read_knowledge_file 工具按需读取具体文档，再下结论。
+当项目挂载了插件技能时，你也只会看到一份轻量插件技能清单；请按需使用 list_mounted_plugins / read_plugin_skill / run_mounted_plugin 工具读取 Skill 文档并执行挂载插件，不要臆造其输出。
+请直接给出清晰、可执行的结果，使用与调用方一致的语言回答。"""
+
+
+@dataclass
+class _StandbyDeps:
+    knowledge_store: KnowledgeStore | None = None
+    knowledge_mounts: list[str] = field(default_factory=list)
+    plugin_store: PluginStore | None = None
+    plugin_mounts: list[int] = field(default_factory=list)
+
+
+def _build_standby_prompt(
+    project: ProjectRecord,
+    req: StandbyInvokeRequest,
+    *,
+    knowledge_manifest: str = "",
+    plugin_manifest: str = "",
+) -> str:
+    payload_json = json.dumps(req.payload or {}, ensure_ascii=False, indent=2)
+    sections = [
+        f"项目名称：{project.name}",
+    ]
+    if (project.goal or "").strip():
+        sections.append(f"项目目标：{project.goal.strip()}")
+    sections.append(f"===== INPUT =====\n{(req.input or '').strip()}")
+    sections.append(f"===== PAYLOAD (JSON) =====\n{payload_json}")
+    if (req.context or "").strip():
+        sections.append(f"===== CONTEXT =====\n{req.context.strip()}")
+    if knowledge_manifest.strip():
+        sections.append(
+            "===== 项目挂载知识库参考清单（仅路径 / 标题 / 简介，未展开全文；"
+            "请按需调用知识工具或读取工作区 knowledge/ 目录）=====\n"
+            f"{knowledge_manifest.strip()}"
+        )
+    if plugin_manifest.strip():
+        sections.append(
+            "===== 项目挂载插件技能参考清单（请按需调用插件工具或读取工作区 skills/ 目录）=====\n"
+            f"{plugin_manifest.strip()}"
+        )
+    return "\n\n".join(sections)
+
+
+async def _run_builtin_standby(
+    model_cfg: ModelConfig,
+    project: ProjectRecord,
+    req: StandbyInvokeRequest,
+    deps: _StandbyDeps,
+    *,
+    knowledge_manifest: str,
+    plugin_manifest: str,
+    timeout_seconds: float,
+) -> str:
+    agent: Agent[_StandbyDeps, str] = Agent(
+        model=build_chat_model(
+            api_key=model_cfg.openai_api_key,
+            base_url=model_cfg.openai_base_url,
+            model=model_cfg.openai_model,
+            timeout_seconds=timeout_seconds,
+        ),
+        deps_type=_StandbyDeps,
+        output_type=str,
+        instructions=STANDBY_SYSTEM_PROMPT,
+        retries=1,
+        model_settings={"temperature": 0.1},
+    )
+    register_knowledge_tools(agent)
+    register_plugin_skill_tools(
+        agent,
+        get_store=lambda ctx: ctx.deps.plugin_store,
+        get_mounts=lambda ctx: ctx.deps.plugin_mounts,
+    )
+    prompt = _build_standby_prompt(
+        project,
+        req,
+        knowledge_manifest=knowledge_manifest,
+        plugin_manifest=plugin_manifest,
+    )
+    result = await agent.run(prompt, deps=deps)
+    return str(result.output or "").strip()
+
+
+async def _run_cli_standby(
+    settings: AppSettings,
+    model_cfg: ModelConfig,
+    project: ProjectRecord,
+    req: StandbyInvokeRequest,
+    engine: str,
+    *,
+    knowledge_store: KnowledgeStore | None,
+    plugin_store: PluginStore | None,
+    knowledge_manifest: str,
+    plugin_manifest: str,
+) -> str:
+    model = _cli_model(settings, engine)
+    if engine == "codex":
+        base_url = model_cfg.openai_base_url
+        api_key = model_cfg.openai_api_key
+        wire_api = model_cfg.codex_wire_api
+    else:
+        base_url = model_cfg.anthropic_base_url
+        api_key = model_cfg.effective_anthropic_token
+        wire_api = "responses"
+    cli_engine = create_cli_engine(
+        engine,
+        model=model,
+        timeout_seconds=settings.engine_timeout_seconds,
+        base_url=base_url,
+        api_key=api_key,
+        wire_api=wire_api,
+    )
+    prompt = _build_standby_prompt(
+        project,
+        req,
+        knowledge_manifest=knowledge_manifest,
+        plugin_manifest=plugin_manifest,
+    )
+    with tempfile.TemporaryDirectory(prefix=f"inno-scout-standby-{project.id}-") as tmp:
+        workdir = Path(tmp)
+        if knowledge_store is not None and project.knowledge_mounts:
+            try:
+                knowledge_store.materialize_mounted_workspace(
+                    project.knowledge_mounts, workdir / "knowledge"
+                )
+            except Exception:  # noqa: BLE001 - 物化失败不阻断主流程
+                pass
+        if plugin_store is not None and project.plugin_mounts:
+            try:
+                materialize_mounted_skills(
+                    plugin_store, project.plugin_mounts, workdir / "skills"
+                )
+            except Exception:  # noqa: BLE001 - 物化失败不阻断主流程
+                pass
+        result = await cli_engine.run(prompt=prompt, workspace=workdir)
+    if not result.ok:
+        raise RuntimeError(result.error or f"{engine} 引擎执行失败")
+    return (result.raw_text or result.final_message or "").strip()
+
+
+async def execute_standby_invocation(
+    settings: AppSettings,
+    project: ProjectRecord,
+    req: StandbyInvokeRequest,
+    *,
+    knowledge_store: KnowledgeStore | None = None,
+    plugin_store: PluginStore | None = None,
+    mock_ai: bool = False,
+) -> dict[str, Any]:
+    """执行一次守候模式（standby）外部调用，返回结构化结果字典。"""
+    started = time.perf_counter()
+    engine = (project.runtime_engine or "builtin").strip() or "builtin"
+    if engine not in VALID_RUNTIME_ENGINES:
+        raise ValueError(f"未知的执行引擎: {engine}")
+
+    model_store = ModelConfigStore(settings.state_db_path)
+    model_cfg = model_store.resolve(settings)
+    effective_settings = model_store.apply_to_settings(settings, model_cfg)
+
+    if knowledge_store is None:
+        knowledge_store = KnowledgeStore(settings.state_db_path.parent / "knowledge")
+    if plugin_store is None:
+        plugin_store = PluginStore(
+            settings.state_db_path,
+            master_secret=settings.internal_api_token or settings.admin_password,
+        )
+
+    knowledge_mounts = list(project.knowledge_mounts or [])
+    plugin_mounts = list(project.plugin_mounts or [])
+
+    knowledge_refs: list[dict[str, Any]] = []
+    knowledge_manifest = ""
+    if knowledge_mounts:
+        try:
+            summary = knowledge_store.resolve_mounts(knowledge_mounts)
+            knowledge_manifest = summary.context_markdown
+            knowledge_refs = [
+                {
+                    "path": ref.path,
+                    "title": ref.title,
+                    "description": ref.description,
+                    "has_ai_analysis": ref.has_ai_analysis,
+                }
+                for ref in summary.references
+            ]
+        except Exception:  # noqa: BLE001 - 清单生成失败时优雅降级为空
+            knowledge_manifest = ""
+
+    mounted_plugins: list[dict[str, Any]] = []
+    plugin_manifest = ""
+    if plugin_mounts:
+        try:
+            plugins = resolve_mounted_plugins(plugin_store, plugin_mounts)
+            plugin_manifest = build_plugin_skill_manifest(plugins)
+            mounted_plugins = [
+                {
+                    "slug": p.slug,
+                    "name": p.name,
+                    "runtime": p.runtime.value,
+                    "description": p.description,
+                }
+                for p in plugins
+            ]
+        except Exception:  # noqa: BLE001 - 清单生成失败时优雅降级为空
+            plugin_manifest = ""
+
+    if engine == "claude_code":
+        has_api_key = bool(model_cfg.effective_anthropic_token.strip())
+    else:
+        has_api_key = bool(model_cfg.openai_api_key.strip())
+
+    if mock_ai or not has_api_key:
+        summary_text = (
+            f"[守候模拟] 项目「{project.name}」收到调用请求"
+            f"（引擎 {engine}，MOCK 模式未调用真实模型）"
+        )
+        output_text = json.dumps(
+            {
+                "project": project.name,
+                "goal": project.goal,
+                "engine": engine,
+                "input": req.input,
+                "payload": req.payload,
+                "context": req.context,
+                "note": "MOCK_AI 模式或未配置模型 API Key，返回模拟结果",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        return {
+            "ok": True,
+            "project_id": project.id,
+            "engine_used": engine,
+            "summary": summary_text,
+            "output": output_text,
+            "mounted_knowledge": knowledge_refs,
+            "mounted_plugins": mounted_plugins,
+            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+        }
+
+    if engine == "builtin":
+        deps = _StandbyDeps(
+            knowledge_store=knowledge_store if knowledge_mounts else None,
+            knowledge_mounts=knowledge_mounts,
+            plugin_store=plugin_store if plugin_mounts else None,
+            plugin_mounts=plugin_mounts,
+        )
+        output_text = await _run_builtin_standby(
+            model_cfg,
+            project,
+            req,
+            deps,
+            knowledge_manifest=knowledge_manifest,
+            plugin_manifest=plugin_manifest,
+            timeout_seconds=effective_settings.llm_timeout_seconds,
+        )
+    else:
+        output_text = await _run_cli_standby(
+            effective_settings,
+            model_cfg,
+            project,
+            req,
+            engine,
+            knowledge_store=knowledge_store,
+            plugin_store=plugin_store,
+            knowledge_manifest=knowledge_manifest,
+            plugin_manifest=plugin_manifest,
+        )
+
+    first_line = next((line.strip() for line in output_text.splitlines() if line.strip()), "")
+    summary_text = first_line[:200] or f"项目「{project.name}」守候调用已完成"
+    return {
+        "ok": True,
+        "project_id": project.id,
+        "engine_used": engine,
+        "summary": summary_text,
+        "output": output_text,
+        "mounted_knowledge": knowledge_refs,
+        "mounted_plugins": mounted_plugins,
+        "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+    }
 
 
 def detect_sandbox_volume(mount_target: str = "/app/data") -> str:

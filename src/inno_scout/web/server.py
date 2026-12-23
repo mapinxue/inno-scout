@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import hmac
+import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -56,6 +57,8 @@ from inno_scout.projects import (
     ProjectSandboxScheduler,
     ProjectStatus,
     ProjectStore,
+    StandbyInvokeRequest,
+    execute_standby_invocation,
 )
 from inno_scout.runner import PatrolRunner
 from inno_scout.runners import RunnerRecord, RunnerStore, RunnerTaskStatus
@@ -160,6 +163,7 @@ class CreateProjectRequest(BaseModel):
     knowledge_mounts: list[str] = Field(default_factory=list)
     plugin_mounts: list[int] = Field(default_factory=list)
     runtime_engine: str = "builtin"
+    execution_mode: Literal["patrol", "standby"] = "patrol"
 
 
 class UpdateProjectRequest(BaseModel):
@@ -168,6 +172,7 @@ class UpdateProjectRequest(BaseModel):
     knowledge_mounts: list[str] | None = None
     plugin_mounts: list[int] | None = None
     runtime_engine: str | None = None
+    execution_mode: Literal["patrol", "standby"] | None = None
 
 
 class IntakeGenerateRequest(BaseModel):
@@ -833,12 +838,24 @@ def create_app(
     @app.middleware("http")
     async def verify_internal_token(request: Request, call_next):
         if internal_token and request.url.path != "/healthz":
-            provided = request.headers.get("x-internal-token", "")
-            if not provided or not hmac.compare_digest(provided, internal_token):
-                return JSONResponse(
-                    status_code=403,
-                    content={"detail": "Forbidden: direct access to backend API is not allowed"},
-                )
+            # 守候模式外部调用入口：允许 Bearer isk_ 密钥或已登录会话直达，
+            # 具体鉴权由 POST /api/projects/{id}/invoke 端点负责。
+            is_standby_invoke = (
+                request.method == "POST"
+                and re.fullmatch(r"/api/projects/\d+/invoke", request.url.path) is not None
+            )
+            auth_header = request.headers.get("authorization", "").strip()
+            has_standby_bearer = auth_header.lower().startswith("bearer isk_")
+            has_session_header = bool(request.headers.get("x-session-token", "").strip())
+            if not (is_standby_invoke and (has_standby_bearer or has_session_header)):
+                provided = request.headers.get("x-internal-token", "")
+                if not provided or not hmac.compare_digest(provided, internal_token):
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": "Forbidden: direct access to backend API is not allowed"
+                        },
+                    )
         return await call_next(request)
 
     app.state.runtime = runtime
@@ -1088,8 +1105,15 @@ def create_app(
             knowledge_mounts=req.knowledge_mounts,
             plugin_mounts=req.plugin_mounts,
             runtime_engine=engine,
+            execution_mode=req.execution_mode,
         )
-        return {"project": _serialize_project(created)}
+        response: dict[str, Any] = {}
+        if created.execution_mode == "standby":
+            created, plaintext_key = runtime.project_store.rotate_standby_key(created.id)
+            response["standby_api_key"] = plaintext_key
+            response["invoke_path"] = f"/api/projects/{created.id}/invoke"
+        response["project"] = _serialize_project(created)
+        return response
 
     @app.put("/api/projects/{project_id}")
     async def api_update_project(
@@ -1114,9 +1138,85 @@ def create_app(
             knowledge_mounts=req.knowledge_mounts,
             plugin_mounts=req.plugin_mounts,
             runtime_engine=engine,
+            execution_mode=req.execution_mode,
         )
         assert updated is not None
-        return {"project": _serialize_project(updated)}
+        response: dict[str, Any] = {}
+        if updated.execution_mode == "standby" and not updated.standby_api_key_prefix:
+            updated, plaintext_key = runtime.project_store.rotate_standby_key(project_id)
+            response["standby_api_key"] = plaintext_key
+            response["invoke_path"] = f"/api/projects/{project_id}/invoke"
+        response["project"] = _serialize_project(updated)
+        return response
+
+    @app.post("/api/projects/{project_id}/standby-key/rotate")
+    async def api_project_rotate_standby_key(
+        project_id: int,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        project = runtime.project_store.get(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        updated, plaintext_key = runtime.project_store.rotate_standby_key(project_id)
+        return {
+            "project": _serialize_project(updated),
+            "standby_api_key": plaintext_key,
+            "invoke_path": f"/api/projects/{project_id}/invoke",
+        }
+
+    @app.post("/api/projects/{project_id}/invoke")
+    async def api_project_invoke(
+        project_id: int,
+        request: Request,
+        req: StandbyInvokeRequest | None = None,
+    ) -> dict[str, Any]:
+        """守候模式外部调用入口：支持 Bearer isk_ 密钥或已登录控制台会话（UI 测试调用）。"""
+        project = runtime.project_store.get(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if project.execution_mode != "standby":
+            raise HTTPException(
+                status_code=400, detail="该项目当前处于巡查模式，请先切换为守候模式"
+            )
+
+        authorized = False
+        auth_header = request.headers.get("authorization", "").strip()
+        if auth_header:
+            scheme, _, token = auth_header.partition(" ")
+            if scheme.lower() == "bearer" and token.strip():
+                if runtime.project_store.verify_standby_key(project_id, token.strip()) is not None:
+                    authorized = True
+            if not authorized:
+                raise HTTPException(status_code=401, detail="守候调用密钥无效或已轮换")
+        else:
+            session_token = request.headers.get("x-session-token", "")
+            if runtime.auth_service.get_user_by_session(session_token) is not None:
+                authorized = True
+            if not authorized:
+                raise HTTPException(status_code=401, detail="缺少有效的守候调用密钥")
+        if not authorized:  # pragma: no cover - 防御性兜底
+            raise HTTPException(status_code=401, detail="缺少有效的守候调用密钥")
+
+        body = req or StandbyInvokeRequest()
+
+        async def _standby_job(slot: str) -> dict[str, Any]:
+            return await execute_standby_invocation(
+                runtime.settings,
+                project,
+                body,
+                knowledge_store=runtime.knowledge_store,
+                plugin_store=runtime.plugin_store,
+                mock_ai=runtime.mock_ai,
+            )
+
+        try:
+            future = runtime.sandbox_scheduler.enqueue(project.id, _standby_job)
+            result = await future
+        except Exception as exc:  # noqa: BLE001
+            runtime.project_store.record_standby_invocation(project_id, error=str(exc)[:1000])
+            raise HTTPException(status_code=500, detail=f"守候调用失败: {str(exc)[:500]}") from exc
+        runtime.project_store.record_standby_invocation(project_id)
+        return result
 
     @app.get("/api/projects/{project_id}")
     async def api_get_project(

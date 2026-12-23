@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import secrets
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -45,6 +48,9 @@ class ProjectStore:
                     knowledge_mounts_json TEXT NOT NULL DEFAULT '[]',
                     plugin_mounts_json TEXT NOT NULL DEFAULT '[]',
                     runtime_engine TEXT NOT NULL DEFAULT 'builtin',
+                    execution_mode TEXT NOT NULL DEFAULT 'patrol',
+                    standby_api_key_hash TEXT NOT NULL DEFAULT '',
+                    standby_api_key_prefix TEXT NOT NULL DEFAULT '',
                     runner_id INTEGER,
                     last_run_at TEXT,
                     next_run_at TEXT,
@@ -73,6 +79,79 @@ class ProjectStore:
                 conn.execute(
                     "ALTER TABLE projects ADD COLUMN plugin_mounts_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "execution_mode" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE projects ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'patrol'"
+                )
+            if "standby_api_key_hash" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE projects "
+                    "ADD COLUMN standby_api_key_hash TEXT NOT NULL DEFAULT ''"
+                )
+            if "standby_api_key_prefix" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE projects "
+                    "ADD COLUMN standby_api_key_prefix TEXT NOT NULL DEFAULT ''"
+                )
+
+    @staticmethod
+    def _normalize_execution_mode(mode: str | None) -> str:
+        clean = (mode or "").strip().lower()
+        if clean == "standby":
+            return "standby"
+        return "patrol"
+
+    # --- standby API key helpers ---
+
+    @staticmethod
+    def generate_standby_key() -> tuple[str, str, str]:
+        """生成守候调用密钥：返回 (raw_key, sha256_hash, display_prefix)。"""
+        raw_key = "isk_" + secrets.token_hex(24)
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        prefix = raw_key[:12] + "..."
+        return raw_key, key_hash, prefix
+
+    def rotate_standby_key(self, project_id: int) -> tuple[ProjectRecord, str]:
+        """为项目轮换守候调用密钥（旧密钥立即失效），返回 (updated_project, 明文密钥)。"""
+        current = self.get(project_id)
+        if current is None:
+            raise KeyError(f"project not found: {project_id}")
+        raw_key, key_hash, prefix = self.generate_standby_key()
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE projects
+                SET standby_api_key_hash = ?, standby_api_key_prefix = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (key_hash, prefix, now_iso, project_id),
+            )
+        updated = self.get(project_id)
+        assert updated is not None
+        return updated, raw_key
+
+    def verify_standby_key(self, project_id: int, raw_key: str) -> ProjectRecord | None:
+        """校验守候调用密钥：仅当项目存在、处于 standby 模式且哈希匹配时返回项目。"""
+        token = (raw_key or "").strip()
+        if not token:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        if str(row["execution_mode"] or "patrol") != "standby":
+            return None
+        stored_hash = str(row["standby_api_key_hash"] or "")
+        if not stored_hash:
+            return None
+        provided_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(provided_hash, stored_hash):
+            return None
+        return self._row_to_record(row)
 
     @staticmethod
     def _clean_mounts(mounts: list[str] | None) -> list[str]:
@@ -127,6 +206,10 @@ class ProjectStore:
             knowledge_mounts=[str(m) for m in mounts_raw] if isinstance(mounts_raw, list) else [],
             plugin_mounts=ProjectStore._parse_plugin_mounts(plugin_mounts_raw),
             runtime_engine=str(row["runtime_engine"] or "builtin"),
+            execution_mode=ProjectStore._normalize_execution_mode(  # type: ignore[arg-type]
+                str(row["execution_mode"] or "patrol")
+            ),
+            standby_api_key_prefix=str(row["standby_api_key_prefix"] or ""),
             runner_id=int(row["runner_id"]) if row["runner_id"] is not None else None,
             last_run_at=datetime.fromisoformat(row["last_run_at"]) if row["last_run_at"] else None,
             next_run_at=datetime.fromisoformat(row["next_run_at"]) if row["next_run_at"] else None,
@@ -145,6 +228,7 @@ class ProjectStore:
         knowledge_mounts: list[str] | None = None,
         plugin_mounts: list[int] | None = None,
         runtime_engine: str = "builtin",
+        execution_mode: str = "patrol",
     ) -> ProjectRecord:
         now_iso = datetime.now(UTC).isoformat()
         mounts_json = json.dumps(self._clean_mounts(knowledge_mounts), ensure_ascii=False)
@@ -156,9 +240,9 @@ class ProjectStore:
                 """
                 INSERT INTO projects (
                     name, role, goal, status, knowledge_mounts_json, plugin_mounts_json,
-                    runtime_engine, created_at, updated_at
+                    runtime_engine, execution_mode, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name.strip(),
@@ -168,6 +252,7 @@ class ProjectStore:
                     mounts_json,
                     plugin_mounts_json,
                     runtime_engine.strip() or "builtin",
+                    self._normalize_execution_mode(execution_mode),
                     now_iso,
                     now_iso,
                 ),
@@ -200,6 +285,7 @@ class ProjectStore:
         knowledge_mounts: list[str] | None = None,
         plugin_mounts: list[int] | None = None,
         runtime_engine: str | None = None,
+        execution_mode: str | None = None,
     ) -> ProjectRecord | None:
         current = self.get(project_id)
         if current is None:
@@ -221,13 +307,18 @@ class ProjectStore:
             if runtime_engine is not None
             else current.runtime_engine
         )
+        new_execution_mode = (
+            self._normalize_execution_mode(execution_mode)
+            if execution_mode is not None
+            else current.execution_mode
+        )
         now_iso = datetime.now(UTC).isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE projects
                 SET name = ?, goal = ?, knowledge_mounts_json = ?, plugin_mounts_json = ?,
-                    runtime_engine = ?, updated_at = ?
+                    runtime_engine = ?, execution_mode = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -236,6 +327,7 @@ class ProjectStore:
                     json.dumps(new_mounts, ensure_ascii=False),
                     json.dumps(new_plugin_mounts, ensure_ascii=False),
                     new_engine,
+                    new_execution_mode,
                     now_iso,
                     project_id,
                 ),
@@ -251,6 +343,7 @@ class ProjectStore:
         knowledge_mounts: list[str] | None = None,
         plugin_mounts: list[int] | None = None,
         runtime_engine: str | None = None,
+        execution_mode: str | None = None,
     ) -> ProjectRecord | None:
         return self.update_basic(
             project_id,
@@ -259,6 +352,7 @@ class ProjectStore:
             knowledge_mounts=knowledge_mounts,
             plugin_mounts=plugin_mounts,
             runtime_engine=runtime_engine,
+            execution_mode=execution_mode,
         )
 
     def save_intake_questions(
@@ -377,13 +471,33 @@ class ProjectStore:
                 (now.isoformat(), next_run.isoformat(), severity, error, now.isoformat(), project_id),
             )
 
-    def list_due_active_projects(self) -> list[ProjectRecord]:
+    def record_standby_invocation(
+        self,
+        project_id: int,
+        *,
+        error: str | None = None,
+    ) -> None:
+        """记录一次守候模式外部调用（仅更新 last_run_at，不改动周期巡查排期）。"""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE projects
+                SET last_run_at = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (now_iso, error, now_iso, project_id),
+            )
+
+    def list_due_projects(self) -> list[ProjectRecord]:
+        """返回到期且处于 patrol 模式的活跃项目（standby 项目绝不参与周期巡查调度）。"""
         now_iso = datetime.now(UTC).isoformat()
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM projects
                 WHERE status = ?
+                  AND execution_mode = 'patrol'
                   AND plan_json IS NOT NULL
                   AND (next_run_at IS NULL OR next_run_at <= ?)
                 ORDER BY id ASC
@@ -391,3 +505,6 @@ class ProjectStore:
                 (ProjectStatus.ACTIVE.value, now_iso),
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
+
+    def list_due_active_projects(self) -> list[ProjectRecord]:
+        return self.list_due_projects()

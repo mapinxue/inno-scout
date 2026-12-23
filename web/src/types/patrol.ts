@@ -160,12 +160,16 @@ export interface ProjectPlan {
   };
 }
 
+export type ExecutionMode = "patrol" | "standby";
+
 export interface ProjectRecord {
   id: number;
   name: string;
   role: string;
   goal: string;
   status: ProjectStatus;
+  execution_mode?: ExecutionMode;
+  standby_api_key_prefix?: string;
   intake_questions: IntakeField[];
   intake_answers: Record<string, unknown>;
   plan: ProjectPlan | null;

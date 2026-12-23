@@ -10,13 +10,16 @@ import {
   Clock,
   Plus,
   Puzzle,
+  Radio,
   RefreshCw,
   Trash2,
+  Webhook,
   X,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
 import type {
   EngineInfo,
+  ExecutionMode,
   ProjectRecord,
   ProjectStatus,
   RuntimeEngine,
@@ -107,6 +110,7 @@ export function ProjectsClient({
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");
   const [runtimeEngine, setRuntimeEngine] = useState<RuntimeEngine>("builtin");
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>("patrol");
   const [knowledgeMounts, setKnowledgeMounts] = useState<string[]>([]);
   const [pluginMounts, setPluginMounts] = useState<number[]>([]);
   const [creating, setCreating] = useState(false);
@@ -162,15 +166,27 @@ export function ProjectsClient({
           knowledge_mounts: knowledgeMounts,
           plugin_mounts: pluginMounts,
           runtime_engine: runtimeEngine,
+          execution_mode: executionMode,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
       const created: ProjectRecord = data.project;
+      if (data.standby_api_key && typeof window !== "undefined") {
+        try {
+          window.sessionStorage.setItem(
+            `inno_scout_standby_key_${created.id}`,
+            String(data.standby_api_key),
+          );
+        } catch {
+          // sessionStorage 不可用时忽略，用户可在项目配置页重置 Key
+        }
+      }
       setDialogOpen(false);
       setName("");
       setGoal("");
       setRuntimeEngine("builtin");
+      setExecutionMode("patrol");
       setKnowledgeMounts([]);
       setPluginMounts([]);
       setFormError(null);
@@ -334,6 +350,25 @@ export function ProjectsClient({
                         >
                           {statusLabel(p.status, isZh)}
                         </Badge>
+                        {p.execution_mode === "standby" ? (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 border-emerald-200 bg-emerald-50 text-[10.5px] text-emerald-700"
+                            title={isZh ? "守候模式：按需 API 触发" : "Standby: triggered via API"}
+                          >
+                            <Webhook className="h-3 w-3" />
+                            {isZh ? "守候" : "Standby"}
+                          </Badge>
+                        ) : (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 border-blue-200 bg-blue-50 text-[10.5px] text-blue-700"
+                            title={isZh ? "巡查模式：定时主动值守" : "Patrol: scheduled checks"}
+                          >
+                            <Radio className="h-3 w-3" />
+                            {isZh ? "巡查" : "Patrol"}
+                          </Badge>
+                        )}
                         <Badge
                           variant="outline"
                           className="font-mono text-[10px]"
@@ -448,6 +483,59 @@ export function ProjectsClient({
                 {formError}
               </div>
             )}
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">
+                {isZh ? "运行模式" : "Execution Mode"}
+              </Label>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup">
+                {(
+                  [
+                    {
+                      value: "patrol" as const,
+                      icon: Radio,
+                      title: isZh ? "巡查（Patrol）" : "Patrol",
+                      desc: isZh ? "定时主动值守与告警" : "Scheduled checks and alerts",
+                      activeClass: "border-blue-500 bg-blue-50 text-blue-700",
+                    },
+                    {
+                      value: "standby" as const,
+                      icon: Webhook,
+                      title: isZh ? "守候（Standby）" : "Standby",
+                      desc: isZh
+                        ? "分配专属 API 端点与调用 Key，按需触发"
+                        : "Dedicated API endpoint + key, triggered on demand",
+                      activeClass: "border-emerald-500 bg-emerald-50 text-emerald-700",
+                    },
+                  ]
+                ).map((opt) => {
+                  const Icon = opt.icon;
+                  const active = executionMode === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => setExecutionMode(opt.value)}
+                      className={`flex items-start gap-2 rounded-md border px-3 py-2.5 text-left transition ${
+                        active
+                          ? opt.activeClass
+                          : "border-border bg-white text-slate-600 hover:border-slate-300"
+                      }`}
+                    >
+                      <Icon className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold">{opt.title}</div>
+                        <div className="mt-0.5 text-[11px] leading-snug opacity-80">
+                          {opt.desc}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <div className="space-y-1.5">
               <Label htmlFor="new-project-name" className="text-xs font-semibold">

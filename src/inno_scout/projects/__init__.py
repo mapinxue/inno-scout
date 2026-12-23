@@ -13,8 +13,10 @@ from inno_scout.projects.sandbox import (
     ProjectSandboxExecutor,
     ProjectSandboxRequest,
     ProjectSandboxScheduler,
+    StandbyInvokeRequest,
     detect_sandbox_volume,
     execute_project_analysis,
+    execute_standby_invocation,
     run_project_sandbox_job,
 )
 from inno_scout.projects.store import ProjectStore
@@ -32,9 +34,11 @@ __all__ = [
     "ProjectStatus",
     "ProjectStore",
     "ScheduledTaskSpec",
+    "StandbyInvokeRequest",
     "VALID_RUNTIME_ENGINES",
     "detect_sandbox_volume",
     "execute_project_analysis",
+    "execute_standby_invocation",
     "parse_services_from_answers",
     "run_project_sandbox_job",
 ]

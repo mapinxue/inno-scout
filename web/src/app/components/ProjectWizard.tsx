@@ -6,13 +6,21 @@ import {
   ArrowRight,
   Bell,
   BookOpen,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Cpu,
+  KeyRound,
+  Loader2,
   Play,
   Puzzle,
+  Radio,
+  RotateCw,
   Save,
+  Send,
   Sparkles,
+  Webhook,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
 import { Badge } from "@/components/ui/badge";
@@ -42,12 +50,23 @@ import { KnowledgeMountPicker } from "./KnowledgeMountPicker";
 import { PluginMountPicker } from "./PluginMountPicker";
 import type {
   EngineInfo,
+  ExecutionMode,
   NotificationConfig,
   ProjectPlan,
   ProjectRecord,
   RunnerRecord,
   RuntimeEngine,
 } from "@/types/patrol";
+
+interface StandbyInvokeResult {
+  ok: boolean;
+  project_id: number;
+  engine_used: string;
+  summary: string;
+  output: string;
+  duration_ms: number;
+  [key: string]: unknown;
+}
 
 interface ProjectWizardProps {
   project: ProjectRecord;
@@ -82,6 +101,19 @@ export function ProjectWizard({
   );
   const [savingEngine, setSavingEngine] = useState(false);
   const [engineNotice, setEngineNotice] = useState<string | null>(null);
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>(
+    project.execution_mode ?? "patrol",
+  );
+  const [savingMode, setSavingMode] = useState(false);
+  const [modeNotice, setModeNotice] = useState<string | null>(null);
+  const [standbyKey, setStandbyKey] = useState<string | null>(null);
+  const [rotatingKey, setRotatingKey] = useState(false);
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
+  const [invokeInput, setInvokeInput] = useState("");
+  const [invoking, setInvoking] = useState(false);
+  const [invokeError, setInvokeError] = useState<string | null>(null);
+  const [invokeResult, setInvokeResult] = useState<StandbyInvokeResult | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(
     project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1,
   );
@@ -112,6 +144,7 @@ export function ProjectWizard({
     setKnowledgeMounts(project.knowledge_mounts ?? []);
     setPluginMounts(project.plugin_mounts ?? []);
     setRuntimeEngine(project.runtime_engine ?? "builtin");
+    setExecutionMode(project.execution_mode ?? "patrol");
     setMountNotice(null);
     setPluginMountNotice(null);
     setEngineNotice(null);
@@ -121,6 +154,117 @@ export function ProjectWizard({
     // 仅在切换项目或后端项目真正更新(updated_at变化)时同步，避免轮询清空用户输入
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncKey]);
+
+  // 新建守候项目后，从 sessionStorage 读取一次性明文 Key 并立即移除
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const storageKey = `inno_scout_standby_key_${project.id}`;
+    try {
+      const stored = window.sessionStorage.getItem(storageKey);
+      if (stored) {
+        setStandbyKey(stored);
+        window.sessionStorage.removeItem(storageKey);
+      }
+    } catch {
+      // sessionStorage 不可用时忽略
+    }
+  }, [project.id]);
+
+  const handleCopy = async (field: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(field);
+      window.setTimeout(() => {
+        setCopiedField((prev) => (prev === field ? null : prev));
+      }, 1800);
+    } catch {
+      // 剪贴板不可用时忽略
+    }
+  };
+
+  const handleChangeExecutionMode = async (mode: ExecutionMode) => {
+    if (mode === executionMode || savingMode) return;
+    setSavingMode(true);
+    setErrorMsg(null);
+    setModeNotice(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ execution_mode: mode }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const updated: ProjectRecord = data.project;
+      skipSyncKeyRef.current = `${updated.id}:${updated.updated_at}`;
+      setExecutionMode(updated.execution_mode ?? mode);
+      if (data.standby_api_key) {
+        setStandbyKey(String(data.standby_api_key));
+        setKeyNotice(null);
+      }
+      onProjectUpdated(updated, false);
+      setModeNotice(
+        mode === "standby"
+          ? isZh
+            ? "已切换为守候模式，并分配专属 API 端点与调用 Key。"
+            : "Switched to Standby mode with a dedicated API endpoint and key."
+          : isZh
+            ? "已切换为巡查模式。"
+            : "Switched to Patrol mode.",
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingMode(false);
+    }
+  };
+
+  const handleRotateStandbyKey = async () => {
+    setRotatingKey(true);
+    setErrorMsg(null);
+    setKeyNotice(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}/standby-key/rotate`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const updated: ProjectRecord = data.project;
+      skipSyncKeyRef.current = `${updated.id}:${updated.updated_at}`;
+      if (data.standby_api_key) setStandbyKey(String(data.standby_api_key));
+      if (updated) onProjectUpdated(updated, false);
+      setKeyNotice(
+        isZh
+          ? "已重新生成调用 Key，旧 Key 已失效。请立即复制保存。"
+          : "New key generated. The previous key is no longer valid — copy it now.",
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRotatingKey(false);
+    }
+  };
+
+  const handleTestInvoke = async () => {
+    if (!invokeInput.trim() || invoking) return;
+    setInvoking(true);
+    setInvokeError(null);
+    setInvokeResult(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}/invoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: invokeInput.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      setInvokeResult(data as StandbyInvokeResult);
+    } catch (err) {
+      setInvokeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInvoking(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -305,9 +449,401 @@ export function ProjectWizard({
   const bannerClass =
     "flex items-center gap-2 rounded-md border px-3 py-2 text-xs";
 
+  const isStandby = executionMode === "standby";
+  const invokeOrigin =
+    typeof window !== "undefined" ? window.location.origin : "";
+  const invokeUrl = `${invokeOrigin}/api/projects/${project.id}/invoke`;
+  const curlSnippet = [
+    `curl -X POST '${invokeUrl || `/api/projects/${project.id}/invoke`}' \\`,
+    `  -H 'Content-Type: application/json' \\`,
+    `  -H 'Authorization: Bearer ${standbyKey || (project.standby_api_key_prefix ? `${project.standby_api_key_prefix}...` : "<YOUR_STANDBY_KEY>")}' \\`,
+    `  -d '{"input":"请检查最近的服务状态并给出建议"}'`,
+  ].join("\n");
+
   return (
     <div className="mx-auto max-w-4xl space-y-4 pb-6">
-      {/* 顶部步骤条 */}
+      {/* 基本信息：巡查 / 守候 模式切换 */}
+      <Card>
+        <CardContent className="space-y-3 p-5">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-foreground">
+              {isZh ? "基本信息" : "Basic Info"}
+              <Badge
+                variant="outline"
+                className={
+                  isStandby
+                    ? "gap-1 border-emerald-200 bg-emerald-50 text-[10.5px] font-semibold text-emerald-700"
+                    : "gap-1 border-blue-200 bg-blue-50 text-[10.5px] font-semibold text-blue-700"
+                }
+              >
+                {isStandby ? (
+                  <Webhook className="h-3 w-3" />
+                ) : (
+                  <Radio className="h-3 w-3" />
+                )}
+                {isStandby ? (isZh ? "守候" : "Standby") : isZh ? "巡查" : "Patrol"}
+              </Badge>
+            </div>
+            <p className="mt-0.5 text-[11.5px] text-muted-foreground">
+              {isZh
+                ? "选择项目的运行模式：巡查模式按设定行程定时主动值守，守候模式分配专属 API 端点与调用 Key，由外部按需触发。"
+                : "Choose how this project runs: Patrol executes on a schedule; Standby exposes a dedicated API endpoint + key that is triggered on demand."}
+            </p>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup">
+            {(
+              [
+                {
+                  value: "patrol" as const,
+                  icon: Radio,
+                  title: isZh ? "巡查（Patrol）" : "Patrol",
+                  desc: isZh ? "定时主动值守与告警" : "Scheduled checks and alerts",
+                  activeClass: "border-blue-500 bg-blue-50 text-blue-700",
+                },
+                {
+                  value: "standby" as const,
+                  icon: Webhook,
+                  title: isZh ? "守候（Standby）" : "Standby",
+                  desc: isZh
+                    ? "分配专属 API 端点与调用 Key，按需触发"
+                    : "Dedicated API endpoint + key, triggered on demand",
+                  activeClass: "border-emerald-500 bg-emerald-50 text-emerald-700",
+                },
+              ]
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const active = executionMode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={savingMode}
+                  onClick={() => void handleChangeExecutionMode(opt.value)}
+                  className={cn(
+                    "flex items-start gap-2 rounded-md border px-3 py-2.5 text-left text-sm transition disabled:opacity-60",
+                    active
+                      ? opt.activeClass
+                      : "border-border bg-white text-slate-600 hover:border-slate-300",
+                  )}
+                >
+                  <Icon className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold">{opt.title}</div>
+                    <div className="mt-0.5 text-[11px] leading-snug opacity-80">
+                      {opt.desc}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+          {savingMode && (
+            <div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              {isZh ? "正在切换运行模式..." : "Switching mode..."}
+            </div>
+          )}
+          {modeNotice && (
+            <div className="flex items-center gap-1.5 text-[11.5px] text-emerald-700">
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {modeNotice}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* 守候模式 API 接入 */}
+      {isStandby && (
+        <Card className="border-emerald-200">
+          <CardHeader className="pb-3">
+            <CardTitle className="flex items-center gap-1.5 text-sm font-bold">
+              <Webhook className="h-4 w-4 text-emerald-600" />
+              {isZh ? "守候模式 API 接入" : "Standby Mode API Access"}
+            </CardTitle>
+            <CardDescription className="text-xs">
+              {isZh
+                ? "外部系统或 Agent 可通过以下专属端点与调用 Key 按需触发本项目。"
+                : "External systems or agents can trigger this project on demand using the endpoint and key below."}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {/* API 端点 */}
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">
+                {isZh ? "API 端点" : "API Endpoint"}
+              </Label>
+              <div className="flex items-center gap-2 rounded-md border border-border bg-slate-50 px-3 py-2">
+                <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-700">
+                  POST
+                </span>
+                <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-slate-700">
+                  {invokeUrl}
+                </code>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 shrink-0 px-2"
+                  onClick={() => void handleCopy("endpoint", invokeUrl)}
+                >
+                  {copiedField === "endpoint" ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copiedField === "endpoint"
+                    ? isZh
+                      ? "已复制"
+                      : "Copied"
+                    : isZh
+                      ? "复制"
+                      : "Copy"}
+                </Button>
+              </div>
+            </div>
+
+            {/* 调用 Key */}
+            <div className="space-y-1.5">
+              <Label className="flex items-center gap-1.5 text-xs font-semibold">
+                <KeyRound className="h-3.5 w-3.5 text-primary" />
+                {isZh ? "调用 Key" : "Invocation Key"}
+              </Label>
+              {standbyKey ? (
+                <div className="space-y-1.5 rounded-md border border-amber-200 bg-amber-50 px-3 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <code className="min-w-0 flex-1 break-all font-mono text-[11.5px] font-semibold text-amber-900">
+                      {standbyKey}
+                    </code>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 shrink-0 px-2"
+                      onClick={() => void handleCopy("key", standbyKey)}
+                    >
+                      {copiedField === "key" ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedField === "key"
+                        ? isZh
+                          ? "已复制"
+                          : "Copied"
+                        : isZh
+                          ? "复制"
+                          : "Copy"}
+                    </Button>
+                  </div>
+                  <p className="text-[11px] leading-snug text-amber-700">
+                    {isZh
+                      ? "⚠️ 明文 Key 仅此一次显示，请妥善保存；离开页面后将只保留前缀。"
+                      : "⚠️ This plaintext key is shown only once — save it now. Only the prefix is kept after you leave."}
+                  </p>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-slate-50 px-3 py-2">
+                  <code className="font-mono text-[11.5px] text-slate-700">
+                    {project.standby_api_key_prefix || (isZh ? "未生成" : "Not generated")}
+                  </code>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2"
+                    onClick={() => {
+                      if (
+                        typeof window !== "undefined" &&
+                        !window.confirm(
+                          isZh
+                            ? "重新生成 Key 后旧 Key 将立即失效，确定继续吗？"
+                            : "Generating a new key invalidates the old one. Continue?",
+                        )
+                      ) {
+                        return;
+                      }
+                      void handleRotateStandbyKey();
+                    }}
+                    disabled={rotatingKey}
+                  >
+                    {rotatingKey ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RotateCw className="h-3.5 w-3.5" />
+                    )}
+                    {rotatingKey
+                      ? isZh
+                        ? "生成中..."
+                        : "Generating..."
+                      : isZh
+                        ? "重置 / 重新生成 Key"
+                        : "Reset / Regenerate Key"}
+                  </Button>
+                </div>
+              )}
+              {standbyKey && (
+                <div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2"
+                    onClick={() => {
+                      if (
+                        typeof window === "undefined" ||
+                        window.confirm(
+                          isZh
+                            ? "重新生成 Key 后旧 Key 将立即失效，确定继续吗？"
+                            : "Generating a new key invalidates the old one. Continue?",
+                        )
+                      ) {
+                        void handleRotateStandbyKey();
+                      }
+                    }}
+                    disabled={rotatingKey}
+                  >
+                    {rotatingKey ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RotateCw className="h-3.5 w-3.5" />
+                    )}
+                    {isZh ? "重置 / 重新生成 Key" : "Reset / Regenerate Key"}
+                  </Button>
+                </div>
+              )}
+              {keyNotice && (
+                <div className="flex items-center gap-1.5 text-[11.5px] text-emerald-700">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {keyNotice}
+                </div>
+              )}
+            </div>
+
+            {/* cURL 示例 */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <Label className="text-xs font-semibold">
+                  {isZh ? "cURL 调用示例" : "cURL Example"}
+                </Label>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2"
+                  onClick={() => void handleCopy("curl", curlSnippet)}
+                >
+                  {copiedField === "curl" ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copiedField === "curl"
+                    ? isZh
+                      ? "已复制"
+                      : "Copied"
+                    : isZh
+                      ? "复制"
+                      : "Copy"}
+                </Button>
+              </div>
+              <pre className="overflow-x-auto rounded-md border border-border bg-slate-900 px-3 py-2.5 font-mono text-[11px] leading-relaxed text-slate-100">
+                {curlSnippet}
+              </pre>
+            </div>
+
+            {/* 在线试调 */}
+            <div className="space-y-2">
+              <Label htmlFor="standby-invoke-input" className="text-xs font-semibold">
+                {isZh ? "在线试调（Test Invoke）" : "Test Invoke"}
+              </Label>
+              <div className="flex flex-wrap items-start gap-2">
+                <Textarea
+                  id="standby-invoke-input"
+                  rows={2}
+                  value={invokeInput}
+                  onChange={(e) => setInvokeInput(e.target.value)}
+                  placeholder={
+                    isZh
+                      ? "输入要发送给该守候 Agent 的指令，例如：检查订单服务健康状态"
+                      : "Enter the instruction to send to this standby agent"
+                  }
+                  className="min-h-[64px] flex-1 text-xs"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={invoking || !invokeInput.trim()}
+                  onClick={() => void handleTestInvoke()}
+                >
+                  {invoking ? <Loader2 className="animate-spin" /> : <Send />}
+                  {invoking
+                    ? isZh
+                      ? "执行中..."
+                      : "Running..."
+                    : isZh
+                      ? "发送测试"
+                      : "Send Test"}
+                </Button>
+              </div>
+              {invokeError && (
+                <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                  {invokeError}
+                </div>
+              )}
+              {invokeResult && (
+                <div className="space-y-2 rounded-md border border-border bg-slate-50 p-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge
+                      variant={invokeResult.ok ? "success" : "destructive"}
+                      className="text-[10.5px]"
+                    >
+                      {invokeResult.ok
+                        ? isZh
+                          ? "成功"
+                          : "OK"
+                        : isZh
+                          ? "失败"
+                          : "Failed"}
+                    </Badge>
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      {invokeResult.engine_used}
+                    </Badge>
+                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <Clock className="h-3 w-3" />
+                      {invokeResult.duration_ms} ms
+                    </span>
+                  </div>
+                  {invokeResult.summary && (
+                    <div>
+                      <div className="text-[11px] font-semibold text-slate-700">
+                        {isZh ? "摘要" : "Summary"}
+                      </div>
+                      <p className="mt-0.5 leading-relaxed text-slate-600">
+                        {invokeResult.summary}
+                      </p>
+                    </div>
+                  )}
+                  {invokeResult.output && (
+                    <div>
+                      <div className="text-[11px] font-semibold text-slate-700">
+                        {isZh ? "输出" : "Output"}
+                      </div>
+                      <pre className="mt-0.5 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-white px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-700">
+                        {invokeResult.output}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* 顶部步骤条（仅巡查模式） */}
+      {!isStandby && (
       <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-border bg-slate-50 p-2">
         {steps.map((s) => {
           const disabled =
@@ -332,6 +868,7 @@ export function ProjectWizard({
           );
         })}
       </div>
+      )}
 
       {errorMsg && (
         <div className={cn(bannerClass, "border-rose-200 bg-rose-50 text-rose-700")}>
@@ -348,7 +885,7 @@ export function ProjectWizard({
       )}
 
       {/* Step 1: 基本信息 */}
-      {activeStep === 1 && (
+      {!isStandby && activeStep === 1 && (
         <Card>
           <form onSubmit={handleGenerateIntake}>
             <CardHeader>
@@ -400,7 +937,7 @@ export function ProjectWizard({
       )}
 
       {/* Step 2: AI 信息索取表单 */}
-      {activeStep === 2 && (
+      {!isStandby && activeStep === 2 && (
         <Card>
           <form onSubmit={handleGeneratePlan}>
             <CardHeader>
@@ -506,7 +1043,7 @@ export function ProjectWizard({
       )}
 
       {/* Step 3: 行程规划、人工限定与通知配置 */}
-      {activeStep === 3 && plan && (
+      {!isStandby && activeStep === 3 && plan && (
         <div className="space-y-4">
           {/* AI 规划摘要 */}
           <Card className="border-primary/30 bg-primary/5">
