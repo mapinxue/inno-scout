@@ -10,6 +10,7 @@ import {
   Clock,
   Cpu,
   Play,
+  Puzzle,
   Save,
   Sparkles,
 } from "lucide-react";
@@ -38,6 +39,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { EngineSelector } from "./EngineSelector";
 import { KnowledgeMountPicker } from "./KnowledgeMountPicker";
+import { PluginMountPicker } from "./PluginMountPicker";
 import type {
   EngineInfo,
   NotificationConfig,
@@ -71,6 +73,9 @@ export function ProjectWizard({
   const [knowledgeMounts, setKnowledgeMounts] = useState<string[]>(project.knowledge_mounts ?? []);
   const [savingMounts, setSavingMounts] = useState(false);
   const [mountNotice, setMountNotice] = useState<string | null>(null);
+  const [pluginMounts, setPluginMounts] = useState<number[]>(project.plugin_mounts ?? []);
+  const [savingPluginMounts, setSavingPluginMounts] = useState(false);
+  const [pluginMountNotice, setPluginMountNotice] = useState<string | null>(null);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [runtimeEngine, setRuntimeEngine] = useState<RuntimeEngine>(
     project.runtime_engine ?? "builtin",
@@ -105,8 +110,10 @@ export function ProjectWizard({
     setNotification(project.notification);
     setRunnerId(project.runner_id ?? null);
     setKnowledgeMounts(project.knowledge_mounts ?? []);
+    setPluginMounts(project.plugin_mounts ?? []);
     setRuntimeEngine(project.runtime_engine ?? "builtin");
     setMountNotice(null);
+    setPluginMountNotice(null);
     setEngineNotice(null);
     setActiveStep(project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1);
     setErrorMsg(null);
@@ -135,6 +142,8 @@ export function ProjectWizard({
 
   const mountsDirty =
     JSON.stringify(knowledgeMounts) !== JSON.stringify(project.knowledge_mounts ?? []);
+  const pluginMountsDirty =
+    JSON.stringify(pluginMounts) !== JSON.stringify(project.plugin_mounts ?? []);
   const engineDirty = runtimeEngine !== (project.runtime_engine ?? "builtin");
 
   const handleSaveEngine = async () => {
@@ -180,6 +189,29 @@ export function ProjectWizard({
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingMounts(false);
+    }
+  };
+
+  const handleSavePluginMounts = async () => {
+    setSavingPluginMounts(true);
+    setErrorMsg(null);
+    setPluginMountNotice(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plugin_mounts: pluginMounts }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const updated: ProjectRecord = data.project;
+      skipSyncKeyRef.current = `${updated.id}:${updated.updated_at}`;
+      onProjectUpdated(updated, false);
+      setPluginMountNotice(isZh ? "插件技能挂载已保存。" : "Plugin skill mounts saved.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPluginMounts(false);
     }
   };
 
@@ -848,6 +880,51 @@ export function ProjectWizard({
               <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-emerald-700">
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 {mountNotice}
+              </div>
+            )}
+          </div>
+
+          <Separator />
+
+          {/* 挂载插件技能（Agent Skills） */}
+          <div>
+            <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 text-sm font-bold text-foreground">
+                  <Puzzle className="h-4 w-4 text-[#2563eb]" />
+                  {isZh ? "挂载插件技能" : "Mounted Plugin Skills"}
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-muted-foreground">
+                  {isZh
+                    ? "将自定义插件作为 Agent Skill 挂载到本项目，AI 在执行值守任务时可调用这些插件能力。"
+                    : "Mount custom plugins as Agent Skills so the AI can invoke them while running this project."}
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                disabled={savingPluginMounts || !pluginMountsDirty}
+                onClick={() => void handleSavePluginMounts()}
+              >
+                <Save />
+                {savingPluginMounts
+                  ? isZh
+                    ? "保存中..."
+                    : "Saving..."
+                  : isZh
+                    ? "保存插件挂载"
+                    : "Save Skills"}
+              </Button>
+            </div>
+            <PluginMountPicker
+              value={pluginMounts}
+              onChange={setPluginMounts}
+              title={isZh ? "选择要挂载的技能插件" : "Choose skill plugins to mount"}
+            />
+            {pluginMountNotice && (
+              <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-emerald-700">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                {pluginMountNotice}
               </div>
             )}
           </div>

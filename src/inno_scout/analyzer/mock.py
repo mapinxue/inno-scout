@@ -7,6 +7,7 @@ from inno_scout.models import CheckCategory, Finding, Observation, PatrolReport,
 
 if TYPE_CHECKING:
     from inno_scout.knowledge import KnowledgeStore
+    from inno_scout.plugins import PluginStore
 
 
 class MockAnalyzer(BaseAnalyzer):
@@ -22,6 +23,8 @@ class MockAnalyzer(BaseAnalyzer):
         extra_context: str = "",
         knowledge_store: KnowledgeStore | None = None,
         knowledge_mounts: list[str] | None = None,
+        plugin_store: PluginStore | None = None,
+        plugin_mounts: list[int] | None = None,
     ) -> PatrolReport:
         findings: list[Finding] = []
         max_severity = Severity.OK

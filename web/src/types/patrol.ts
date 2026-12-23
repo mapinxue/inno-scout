@@ -171,6 +171,7 @@ export interface ProjectRecord {
   plan: ProjectPlan | null;
   notification: NotificationConfig;
   knowledge_mounts?: string[];
+  plugin_mounts?: number[];
   runtime_engine?: RuntimeEngine;
   runner_id: number | null;
   last_run_at: string | null;
@@ -241,6 +242,43 @@ export interface PluginExecutionResult {
   stderr: string;
   parsed_json: Record<string, unknown> | unknown[] | null;
   runtime: PluginRuntime;
+}
+
+export interface PluginChatEngineInfo {
+  kind: RuntimeEngine;
+  label: string;
+  configured: boolean;
+  available: boolean;
+  model: string;
+  detail: string;
+}
+
+export interface PluginChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface PluginEnvHint {
+  key_name: string;
+  is_secret: boolean;
+  description: string;
+}
+
+export interface PluginDraft {
+  slug: string;
+  name: string;
+  description: string;
+  runtime: PluginRuntime;
+  plugin_md: string;
+  script_code: string;
+  timeout_seconds: number;
+  env_hints: PluginEnvHint[];
+}
+
+export interface PluginChatResponse {
+  reply: string;
+  engine_used: string;
+  draft: PluginDraft | null;
 }
 
 export interface EngineEffectivePreview {

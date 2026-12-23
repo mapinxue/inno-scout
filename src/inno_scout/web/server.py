@@ -37,9 +37,12 @@ from inno_scout.knowledge import (
 from inno_scout.models import Observation
 from inno_scout.notifiers import BaseNotifier, FeishuNotifier, WebhookNotifier
 from inno_scout.plugins import (
+    PluginChatRequest,
     PluginRuntime,
     PluginStore,
+    chat_build_plugin,
     execute_plugin,
+    list_configured_chat_engines,
     probe_runtime_env,
 )
 from inno_scout.projects import (
@@ -155,6 +158,7 @@ class CreateProjectRequest(BaseModel):
     role: str = "ops_patrol"
     goal: str = ""
     knowledge_mounts: list[str] = Field(default_factory=list)
+    plugin_mounts: list[int] = Field(default_factory=list)
     runtime_engine: str = "builtin"
 
 
@@ -162,6 +166,7 @@ class UpdateProjectRequest(BaseModel):
     name: str | None = None
     goal: str | None = None
     knowledge_mounts: list[str] | None = None
+    plugin_mounts: list[int] | None = None
     runtime_engine: str | None = None
 
 
@@ -306,6 +311,8 @@ class _DynamicAnalyzer(BaseAnalyzer):
         extra_context: str = "",
         knowledge_store: KnowledgeStore | None = None,
         knowledge_mounts: list[str] | None = None,
+        plugin_store: object | None = None,
+        plugin_mounts: list[int] | None = None,
     ) -> Any:
         settings = self._settings_provider()
         analyzer = _build_analyzer(
@@ -318,6 +325,8 @@ class _DynamicAnalyzer(BaseAnalyzer):
             extra_context=extra_context,
             knowledge_store=knowledge_store,
             knowledge_mounts=knowledge_mounts,
+            plugin_store=plugin_store,
+            plugin_mounts=plugin_mounts,
         )
 
 
@@ -528,6 +537,7 @@ class ServerRuntime:
                 output_spec=project.plan.output_spec.model_dump(mode="json"),
                 knowledge_context=knowledge_context,
                 knowledge_mounts=list(project.knowledge_mounts),
+                plugin_mounts=list(project.plugin_mounts),
                 dry_run=effective_dry_run,
             )
 
@@ -578,6 +588,8 @@ class ServerRuntime:
                 extra_context: str = "",
                 knowledge_store: KnowledgeStore | None = None,
                 knowledge_mounts: list[str] | None = None,
+                plugin_store: object | None = None,
+                plugin_mounts: list[int] | None = None,
             ) -> Any:
                 return report
 
@@ -654,6 +666,8 @@ class ServerRuntime:
             extra_context=knowledge_context,
             knowledge_store=self.knowledge_store,
             knowledge_mounts=list(project.knowledge_mounts),
+            plugin_store=self.plugin_store,
+            plugin_mounts=list(project.plugin_mounts),
         )
         self.runner_store.complete_task(task_id, status=RunnerTaskStatus.COMPLETED)
         self.project_store.record_execution(
@@ -707,6 +721,7 @@ def create_app(
         mock_ai=mock_ai,
         settings_provider=effective_settings,
         knowledge_store=knowledge_store,
+        plugin_store=plugin_store,
     )
     notifiers = _build_notifiers(app_settings)
     knowledge_extractor = KnowledgeExtractor(
@@ -1071,6 +1086,7 @@ def create_app(
             role=req.role,
             goal=req.goal,
             knowledge_mounts=req.knowledge_mounts,
+            plugin_mounts=req.plugin_mounts,
             runtime_engine=engine,
         )
         return {"project": _serialize_project(created)}
@@ -1096,6 +1112,7 @@ def create_app(
             name=req.name,
             goal=req.goal,
             knowledge_mounts=req.knowledge_mounts,
+            plugin_mounts=req.plugin_mounts,
             runtime_engine=engine,
         )
         assert updated is not None
@@ -1134,12 +1151,18 @@ def create_app(
         if not goal:
             raise HTTPException(status_code=400, detail="请先描述该项目要做什么")
         knowledge_context = runtime.resolve_knowledge_context(project.knowledge_mounts)
+        intake_kwargs: dict[str, Any] = {
+            "knowledge_context": knowledge_context,
+            "knowledge_store": runtime.knowledge_store,
+            "knowledge_mounts": list(project.knowledge_mounts),
+        }
+        if project.plugin_mounts:
+            intake_kwargs["plugin_store"] = runtime.plugin_store
+            intake_kwargs["plugin_mounts"] = list(project.plugin_mounts)
         questions = await runtime.planner.generate_intake_questions(
             project,
             goal,
-            knowledge_context=knowledge_context,
-            knowledge_store=runtime.knowledge_store,
-            knowledge_mounts=list(project.knowledge_mounts),
+            **intake_kwargs,
         )
         updated = runtime.project_store.save_intake_questions(
             project_id,
@@ -1159,12 +1182,18 @@ def create_app(
         if project is None:
             raise HTTPException(status_code=404, detail="项目不存在")
         knowledge_context = runtime.resolve_knowledge_context(project.knowledge_mounts)
+        plan_kwargs: dict[str, Any] = {
+            "knowledge_context": knowledge_context,
+            "knowledge_store": runtime.knowledge_store,
+            "knowledge_mounts": list(project.knowledge_mounts),
+        }
+        if project.plugin_mounts:
+            plan_kwargs["plugin_store"] = runtime.plugin_store
+            plan_kwargs["plugin_mounts"] = list(project.plugin_mounts)
         plan = await runtime.planner.generate_plan(
             project,
             req.answers,
-            knowledge_context=knowledge_context,
-            knowledge_store=runtime.knowledge_store,
-            knowledge_mounts=list(project.knowledge_mounts),
+            **plan_kwargs,
         )
         updated = runtime.project_store.save_plan(
             project_id,
@@ -1372,6 +1401,35 @@ def create_app(
             timeout_seconds=req.timeout_seconds,
         )
         return {"plugin": created.model_dump(mode="json")}
+
+    @app.get("/api/plugins/chat/engines")
+    async def api_plugin_chat_engines(
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        cfg = model_config_store.resolve(app_settings)
+        engines = list_configured_chat_engines(
+            effective_settings(),
+            cfg,
+            mock_ai=runtime.mock_ai,
+        )
+        return {"engines": [e.model_dump(mode="json") for e in engines]}
+
+    @app.post("/api/plugins/chat")
+    async def api_plugin_chat(
+        req: PluginChatRequest,
+        _: UserInfo = Depends(require_user),
+    ) -> dict[str, Any]:
+        cfg = model_config_store.resolve(app_settings)
+        try:
+            response = await chat_build_plugin(
+                req,
+                effective_settings(),
+                cfg,
+                mock_ai=runtime.mock_ai,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return response.model_dump(mode="json")
 
     @app.get("/api/plugins/{plugin_id}")
     async def api_get_plugin(

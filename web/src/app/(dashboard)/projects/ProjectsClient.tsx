@@ -9,6 +9,7 @@ import {
   Bot,
   Clock,
   Plus,
+  Puzzle,
   RefreshCw,
   Trash2,
   X,
@@ -43,6 +44,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { EngineSelector, engineLabel } from "@/app/components/EngineSelector";
 import { KnowledgeMountPicker } from "@/app/components/KnowledgeMountPicker";
+import { PluginMountPicker } from "@/app/components/PluginMountPicker";
 
 type BadgeVariant = React.ComponentProps<typeof Badge>["variant"];
 
@@ -106,6 +108,7 @@ export function ProjectsClient({
   const [goal, setGoal] = useState("");
   const [runtimeEngine, setRuntimeEngine] = useState<RuntimeEngine>("builtin");
   const [knowledgeMounts, setKnowledgeMounts] = useState<string[]>([]);
+  const [pluginMounts, setPluginMounts] = useState<number[]>([]);
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -157,6 +160,7 @@ export function ProjectsClient({
           role: "ops_patrol",
           goal: goal.trim(),
           knowledge_mounts: knowledgeMounts,
+          plugin_mounts: pluginMounts,
           runtime_engine: runtimeEngine,
         }),
       });
@@ -168,6 +172,7 @@ export function ProjectsClient({
       setGoal("");
       setRuntimeEngine("builtin");
       setKnowledgeMounts([]);
+      setPluginMounts([]);
       setFormError(null);
       router.refresh();
       router.push(`/projects/${created.id}?tab=setup`);
@@ -305,6 +310,7 @@ export function ProjectsClient({
           {projects.map((p) => {
             const engine = p.runtime_engine ?? "builtin";
             const knowledgeCount = p.knowledge_mounts?.length ?? 0;
+            const pluginCount = p.plugin_mounts?.length ?? 0;
             return (
               <Card
                 key={p.id}
@@ -346,6 +352,20 @@ export function ProjectsClient({
                           <BookOpen className="h-3 w-3" />
                           {knowledgeCount}
                         </Badge>
+                        {pluginCount > 0 && (
+                          <Badge
+                            variant="secondary"
+                            className="gap-1 bg-[#eff6ff] text-[10.5px] text-[#1d4ed8]"
+                            title={
+                              isZh
+                                ? `已挂载 ${pluginCount} 个技能插件`
+                                : `${pluginCount} mounted skill plugins`
+                            }
+                          >
+                            <Puzzle className="h-3 w-3" />
+                            {pluginCount}
+                          </Badge>
+                        )}
                       </div>
                     </div>
                     <Button
@@ -473,17 +493,31 @@ export function ProjectsClient({
               />
             </div>
 
-            <div className="space-y-1.5">
-              <Label className="flex items-center gap-1.5 text-xs font-semibold">
-                <BookOpen className="h-3.5 w-3.5 text-primary" />
-                {isZh ? "挂载知识上下文（可选）" : "Mounted Knowledge (Optional)"}
-              </Label>
-              <KnowledgeMountPicker
-                value={knowledgeMounts}
-                onChange={setKnowledgeMounts}
-                compact
-                title={isZh ? "选择要挂载的文件夹 / 笔记" : "Choose folders / notes to mount"}
-              />
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="min-w-0 space-y-1.5">
+                <Label className="flex items-center gap-1.5 text-xs font-semibold">
+                  <BookOpen className="h-3.5 w-3.5 text-primary" />
+                  {isZh ? "挂载知识上下文（可选）" : "Mounted Knowledge (Optional)"}
+                </Label>
+                <KnowledgeMountPicker
+                  value={knowledgeMounts}
+                  onChange={setKnowledgeMounts}
+                  compact
+                  title={isZh ? "选择要挂载的文件夹 / 笔记" : "Choose folders / notes to mount"}
+                />
+              </div>
+              <div className="min-w-0 space-y-1.5">
+                <Label className="flex items-center gap-1.5 text-xs font-semibold">
+                  <Puzzle className="h-3.5 w-3.5 text-[#2563eb]" />
+                  {isZh ? "挂载插件技能（可选）" : "Mounted Plugin Skills (Optional)"}
+                </Label>
+                <PluginMountPicker
+                  value={pluginMounts}
+                  onChange={setPluginMounts}
+                  compact
+                  title={isZh ? "选择要挂载的技能插件" : "Choose skill plugins to mount"}
+                />
+              </div>
             </div>
 
             <DialogFooter>

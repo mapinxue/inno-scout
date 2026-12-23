@@ -20,6 +20,12 @@ from inno_scout.config import (
 )
 from inno_scout.knowledge import KnowledgeStore
 from inno_scout.knowledge.tools import register_knowledge_tools
+from inno_scout.plugins import PluginStore
+from inno_scout.plugins.skills import (
+    build_plugin_skill_manifest,
+    register_plugin_skill_tools,
+    resolve_mounted_plugins,
+)
 from inno_scout.projects.models import (
     IntakeField,
     OutputSpec,
@@ -33,6 +39,7 @@ INTAKE_SYSTEM_PROMPT = """你是一名资深运维架构师与 AI Agent 编排�
 请分析该目标，判断启动无人值守巡查前必须向管理员索取哪些关键信息。
 当项目挂载了知识库时，你只会看到一份轻量参考清单（文档路径 + 20-80 字简介），不会自动看到全文；
 请根据简介判断相关性后，使用 list_mounted_knowledge / search_mounted_knowledge / read_knowledge_file 工具按需读取服务器清单、运维手册或规范文档，再提出问题。
+当项目挂载了插件技能时，你只会看到一份轻量插件技能清单；请按需使用 list_mounted_plugins / read_plugin_skill / run_mounted_plugin 工具了解挂载能力，并在提问中考虑这些能力。
 要求：
 1. 必须包含 key 为 "services"（field_type="textarea"，每行一个服务，格式：服务名|URL|健康检查路径）和 "interval_minutes"（field_type="number"，巡查频率分钟）两个核心字段，方便后续自动生成可执行巡查计划。
 2. 总共 4 到 6 个高价值中文问题，简洁务实，给出合理的 placeholder 与默认值。
@@ -46,6 +53,7 @@ PLAN_SYSTEM_PROMPT = """你是一名资深 SRE 与 AI Agent 调度规划师。
 - output_spec：限定长期值守输出语言、风格、最低告警等级与附加约束。
 当项目挂载了知识库时，你只会看到一份轻量参考清单（文档路径 + 20-80 字简介），不会自动看到全文；
 请使用 list_mounted_knowledge / search_mounted_knowledge / read_knowledge_file 工具按需读取相关文档，使行程与约束贴合实际运维手册与规范。
+当项目挂载了插件技能时，请结合轻量插件技能清单，按需使用 list_mounted_plugins / read_plugin_skill / run_mounted_plugin 工具，把插件能力纳入巡查任务规划。
 """
 
 
@@ -53,6 +61,8 @@ PLAN_SYSTEM_PROMPT = """你是一名资深 SRE 与 AI Agent 调度规划师。
 class _PlannerDeps:
     knowledge_store: KnowledgeStore | None = None
     knowledge_mounts: list[str] | None = None
+    plugin_store: PluginStore | None = None
+    plugin_mounts: list[int] | None = None
 
 
 class _IntakePayload(BaseModel):
@@ -220,6 +230,17 @@ def _knowledge_block(knowledge_context: str) -> str:
     )
 
 
+def _plugin_block(manifest: str) -> str:
+    context = (manifest or "").strip()
+    if not context:
+        return ""
+    return (
+        "\n\n已挂载插件技能参考清单（仅轻量元数据，未展开 Skill 文档与源码；"
+        "请按需调用 list_mounted_plugins / read_plugin_skill / run_mounted_plugin 工具）：\n"
+        f"{context}"
+    )
+
+
 class ProjectPlanner:
     """基于 PydanticAI Agent 的信息索取与巡查行程定制器（含本地规则兜底）。"""
 
@@ -230,11 +251,13 @@ class ProjectPlanner:
         mock_ai: bool = False,
         settings_provider: Callable[[], AppSettings] | None = None,
         knowledge_store: KnowledgeStore | None = None,
+        plugin_store: PluginStore | None = None,
     ) -> None:
         self.settings = settings
         self.mock_ai = mock_ai
         self._settings_provider = settings_provider
         self._knowledge_store = knowledge_store
+        self._plugin_store = plugin_store
         self._intake_agent: Agent[_PlannerDeps, _IntakePayload] | None = None
         self._plan_agent: Agent[_PlannerDeps, _PlanPayload] | None = None
         self._agents_key: tuple[str, str, str, float] | None = None
@@ -289,6 +312,16 @@ class ProjectPlanner:
         )
         register_knowledge_tools(intake_agent)
         register_knowledge_tools(plan_agent)
+        register_plugin_skill_tools(
+            intake_agent,
+            get_store=lambda ctx: ctx.deps.plugin_store,
+            get_mounts=lambda ctx: ctx.deps.plugin_mounts or [],
+        )
+        register_plugin_skill_tools(
+            plan_agent,
+            get_store=lambda ctx: ctx.deps.plugin_store,
+            get_mounts=lambda ctx: ctx.deps.plugin_mounts or [],
+        )
         self._intake_agent = intake_agent
         self._plan_agent = plan_agent
         self._agents_key = signature
@@ -298,11 +331,30 @@ class ProjectPlanner:
         self,
         knowledge_store: KnowledgeStore | None,
         knowledge_mounts: list[str] | None,
+        plugin_store: PluginStore | None = None,
+        plugin_mounts: list[int] | None = None,
     ) -> _PlannerDeps:
         return _PlannerDeps(
             knowledge_store=knowledge_store or self._knowledge_store,
             knowledge_mounts=list(knowledge_mounts or []),
+            plugin_store=plugin_store or self._plugin_store,
+            plugin_mounts=list(plugin_mounts or []),
         )
+
+    def _plugin_manifest(
+        self,
+        plugin_store: PluginStore | None,
+        plugin_mounts: list[int] | None,
+    ) -> str:
+        store = plugin_store or self._plugin_store
+        if store is None or not plugin_mounts:
+            return ""
+        try:
+            return build_plugin_skill_manifest(
+                resolve_mounted_plugins(store, plugin_mounts)
+            )
+        except Exception:  # noqa: BLE001 - 清单生成失败时优雅降级为空
+            return ""
 
     async def generate_intake_questions(
         self,
@@ -312,19 +364,33 @@ class ProjectPlanner:
         knowledge_context: str = "",
         knowledge_store: KnowledgeStore | None = None,
         knowledge_mounts: list[str] | None = None,
+        plugin_store: PluginStore | None = None,
+        plugin_mounts: list[int] | None = None,
     ) -> list[IntakeField]:
         fallback = _default_ops_questions(goal)
         intake_agent, _ = self._get_agents()
         if intake_agent is None:
             return fallback
 
-        user_prompt = f"项目名称：{project.name}\nAgent 角色：{project.role}\n项目目标：{goal}{_knowledge_block(knowledge_context)}"
+        effective_plugin_store = plugin_store or self._plugin_store
+        effective_plugin_mounts = (
+            list(plugin_mounts) if plugin_mounts is not None else list(project.plugin_mounts)
+        )
+        plugin_manifest = self._plugin_manifest(
+            effective_plugin_store, effective_plugin_mounts
+        )
+        user_prompt = (
+            f"项目名称：{project.name}\nAgent 角色：{project.role}\n项目目标：{goal}"
+            f"{_knowledge_block(knowledge_context)}{_plugin_block(plugin_manifest)}"
+        )
         try:
             result = await intake_agent.run(
                 user_prompt,
                 deps=self._deps(
                     knowledge_store,
                     knowledge_mounts if knowledge_mounts is not None else project.knowledge_mounts,
+                    effective_plugin_store,
+                    effective_plugin_mounts,
                 ),
             )
             parsed = list(result.output.questions)
@@ -345,6 +411,8 @@ class ProjectPlanner:
         knowledge_context: str = "",
         knowledge_store: KnowledgeStore | None = None,
         knowledge_mounts: list[str] | None = None,
+        plugin_store: PluginStore | None = None,
+        plugin_mounts: list[int] | None = None,
     ) -> ProjectPlan:
         patrol_config = parse_services_from_answers(project.name, answers)
         try:
@@ -388,11 +456,18 @@ class ProjectPlanner:
         if plan_agent is None:
             return default_plan
 
+        effective_plugin_store = plugin_store or self._plugin_store
+        effective_plugin_mounts = (
+            list(plugin_mounts) if plugin_mounts is not None else list(project.plugin_mounts)
+        )
+        plugin_manifest = self._plugin_manifest(
+            effective_plugin_store, effective_plugin_mounts
+        )
         user_prompt = (
             f"项目名称：{project.name}\n"
             f"项目目标：{project.goal}\n"
             f"管理员填写的信息：{json.dumps(answers, ensure_ascii=False, indent=2)}"
-            f"{_knowledge_block(knowledge_context)}"
+            f"{_knowledge_block(knowledge_context)}{_plugin_block(plugin_manifest)}"
         )
         try:
             result = await plan_agent.run(
@@ -400,6 +475,8 @@ class ProjectPlanner:
                 deps=self._deps(
                     knowledge_store,
                     knowledge_mounts if knowledge_mounts is not None else project.knowledge_mounts,
+                    effective_plugin_store,
+                    effective_plugin_mounts,
                 ),
             )
             payload = result.output

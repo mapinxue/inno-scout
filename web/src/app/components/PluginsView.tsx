@@ -11,6 +11,7 @@ import {
   Plus,
   Puzzle,
   Save,
+  Sparkles,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -50,6 +51,7 @@ import {
 } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/i18n/I18nProvider";
+import { PluginChatBuilder } from "./PluginChatBuilder";
 import type {
   PluginExecutionResult,
   PluginRecord,
@@ -117,6 +119,7 @@ export function PluginsView({
   const [selectedId, setSelectedId] = useState<number | null>(pluginList[0]?.id ?? null);
   const [tab, setTab] = useState<EditorTab>("md");
   const [showCreate, setShowCreate] = useState(false);
+  const [showChat, setShowChat] = useState(false);
 
   // 新建插件表单
   const [newName, setNewName] = useState("");
@@ -325,6 +328,11 @@ export function PluginsView({
           <h2 className="text-sm font-bold text-[#1d1729]">
             {isZh ? "插件管理系统（Plugins）" : "Plugin Management"}
           </h2>
+          <div className="mt-1 text-[11px] text-[#6e6580]">
+            {isZh
+              ? "插件即 Agent Skill：可挂载到项目（创建 / 编辑项目时勾选），由 AI 在值守过程中调用。"
+              : "Plugins are Agent Skills: mount them on projects (when creating / editing) for the AI to invoke at runtime."}
+          </div>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#6e6580]">
             <span>{isZh ? "运行环境：" : "Runtimes:"}</span>
             <Badge
@@ -347,10 +355,20 @@ export function PluginsView({
           </div>
         </div>
 
-        <Button size="sm" onClick={() => setShowCreate(true)}>
-          <Plus className="h-3.5 w-3.5" />
-          {isZh ? "新建插件" : "New Plugin"}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            onClick={() => setShowChat(true)}
+            className="bg-[#2563eb] text-xs hover:bg-[#1d4ed8]"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {isZh ? "AI 对话新建 / AI Builder" : "AI Builder"}
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => setShowCreate(true)}>
+            <Plus className="h-3.5 w-3.5" />
+            {isZh ? "新建插件" : "New Plugin"}
+          </Button>
+        </div>
       </div>
 
       {errorMsg && (
@@ -377,9 +395,21 @@ export function PluginsView({
               : `Installed Plugins (${pluginList.length})`}
           </div>
           {pluginList.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-12 text-center text-xs text-[#8b829c]">
+            <div className="flex flex-col items-center justify-center px-4 py-10 text-center text-xs text-[#8b829c]">
               <Puzzle className="mb-2 h-6 w-6 text-[#93c5fd]" />
-              {isZh ? "暂无插件，点击右上角新建" : "No plugins yet"}
+              <div>
+                {isZh
+                  ? "暂无插件（Agent Skill），点击右上角新建"
+                  : "No plugins (Agent Skills) yet — create one above"}
+              </div>
+              <Button
+                size="sm"
+                onClick={() => setShowChat(true)}
+                className="mt-3 bg-[#2563eb] text-xs hover:bg-[#1d4ed8]"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {isZh ? "AI 对话新建插件" : "Create with AI"}
+              </Button>
             </div>
           ) : (
             <div className="divide-y divide-[#efedf5]">
@@ -825,6 +855,19 @@ export function PluginsView({
           )}
         </Card>
       </div>
+
+      <PluginChatBuilder
+        open={showChat}
+        onOpenChange={setShowChat}
+        onCreated={(plugin, createdNotice) => {
+          setSelectedId(plugin.id);
+          setNotice(
+            createdNotice ??
+              (isZh ? "插件已创建并启用。" : "Plugin created and enabled."),
+          );
+          void refresh();
+        }}
+      />
 
       {/* 新建插件弹窗 */}
       <Dialog open={showCreate} onOpenChange={setShowCreate}>

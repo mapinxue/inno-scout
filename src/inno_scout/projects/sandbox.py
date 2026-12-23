@@ -22,6 +22,12 @@ from inno_scout.engines import CLI_ENGINE_KINDS, create_cli_engine
 from inno_scout.engines.proc import run_cli_process
 from inno_scout.knowledge import KnowledgeStore
 from inno_scout.models import Observation, PatrolReport
+from inno_scout.plugins import PluginStore
+from inno_scout.plugins.skills import (
+    build_plugin_skill_manifest,
+    materialize_mounted_skills,
+    resolve_mounted_plugins,
+)
 
 VALID_RUNTIME_ENGINES: tuple[str, ...] = ("builtin", *CLI_ENGINE_KINDS)
 
@@ -59,6 +65,8 @@ CLI_PROMPT = (
     "以及若存在的 knowledge/INDEX.md（项目挂载知识库的轻量参考清单，仅路径与简介）；"
     "再根据清单用文件/检索工具按需读取 knowledge/ai/<path>（AI 提炼分析）或 "
     "knowledge/files/<path>（原文件完整 Markdown），综合研判服务健康与安全状况，"
+    "若存在 skills/INDEX.md（项目挂载插件技能轻量清单），请按需读取 skills/<slug>/SKILL.md "
+    "并通过 skills/<slug>/run.py（或 run.sh）以 JSON stdin 调用挂载插件技能，"
     "最终只输出符合 OUTPUT_SCHEMA.json 的 JSON。"
 )
 
@@ -74,6 +82,7 @@ class ProjectSandboxRequest(BaseModel):
     output_spec: dict[str, Any] = {}
     knowledge_context: str = ""
     knowledge_mounts: list[str] = Field(default_factory=list)
+    plugin_mounts: list[int] = Field(default_factory=list)
     dry_run: bool = False
     observations: list[dict[str, Any]] | None = None
 
@@ -155,6 +164,15 @@ def _build_cli_prompt(
             "knowledge/INDEX.md 为索引，knowledge/ai/<path> 为 AI 提炼分析，"
             "knowledge/files/<path> 为原文件完整 Markdown；请按需自行读取相关文件，不要臆造。"
         )
+    skills_section = ""
+    if req.plugin_mounts:
+        skills_section = (
+            "\n\n===== MOUNTED SKILLS (lightweight manifest) =====\n"
+            "当前工作区 skills/ 目录已物化挂载插件技能：skills/INDEX.md 为轻量索引，"
+            "skills/<slug>/SKILL.md 为技能说明与 I/O 契约，"
+            "skills/<slug>/run.py（或 run.sh）可从 stdin 读取 JSON payload 并执行脚本；"
+            "请按需读取并调用，未挂载的 slug 不可用。"
+        )
     goal_section = f"\n项目目标：{req.goal}" if req.goal.strip() else ""
     return (
         "你是资深 SRE 与应用安全工程师，请根据以下服务巡查观测数据与项目知识库，"
@@ -168,7 +186,7 @@ def _build_cli_prompt(
         "- patrol_name 固定为项目名称。\n\n"
         f"项目名称：{name}{goal_section}\n\n"
         f"===== OBSERVATIONS =====\n{observations_json}"
-        f"{knowledge_section}"
+        f"{knowledge_section}{skills_section}"
     )
 
 
@@ -181,6 +199,7 @@ async def _run_cli_engine(
     model_cfg: ModelConfig,
     *,
     knowledge_store: KnowledgeStore | None = None,
+    plugin_store: PluginStore | None = None,
 ) -> PatrolReport:
     schema = PatrolReport.model_json_schema()
     model = _cli_model(settings, engine)
@@ -217,6 +236,13 @@ async def _run_cli_engine(
             try:
                 knowledge_store.materialize_mounted_workspace(
                     req.knowledge_mounts, workdir / "knowledge"
+                )
+            except Exception:  # noqa: BLE001 - 物化失败不阻断主流程
+                pass
+        if plugin_store is not None and req.plugin_mounts:
+            try:
+                materialize_mounted_skills(
+                    plugin_store, req.plugin_mounts, workdir / "skills"
                 )
             except Exception:  # noqa: BLE001 - 物化失败不阻断主流程
                 pass
@@ -278,6 +304,26 @@ async def execute_project_analysis(
         except Exception:  # noqa: BLE001 - 解析失败时优雅降级为空
             knowledge_context = ""
 
+    # 插件技能：默认位于同一 SQLite 状态库（与 Web 控制面共享 master secret）
+    plugin_store = PluginStore(
+        settings.state_db_path,
+        master_secret=settings.internal_api_token or settings.admin_password,
+    )
+    plugin_mounts = list(req.plugin_mounts or [])
+    plugin_manifest = ""
+    if plugin_mounts:
+        try:
+            plugin_manifest = build_plugin_skill_manifest(
+                resolve_mounted_plugins(plugin_store, plugin_mounts)
+            )
+        except Exception:  # noqa: BLE001 - 清单生成失败时优雅降级为空
+            plugin_manifest = ""
+    extra_context = knowledge_context
+    if plugin_manifest:
+        extra_context = (
+            f"{knowledge_context}\n\n{plugin_manifest}" if knowledge_context else plugin_manifest
+        )
+
     if req.observations is not None:
         observations = [Observation.model_validate(item) for item in req.observations]
     else:
@@ -288,9 +334,11 @@ async def execute_project_analysis(
         report = await analyzer.analyze(
             name,
             observations,
-            extra_context=knowledge_context,
+            extra_context=extra_context,
             knowledge_store=knowledge_store if knowledge_mounts else None,
             knowledge_mounts=knowledge_mounts,
+            plugin_store=plugin_store if plugin_mounts else None,
+            plugin_mounts=plugin_mounts,
         )
         if engine != "builtin":
             report = report.model_copy(
@@ -313,15 +361,18 @@ async def execute_project_analysis(
             name,
             model_cfg,
             knowledge_store=knowledge_store,
+            plugin_store=plugin_store,
         )
     except Exception as exc:  # noqa: BLE001 - CLI 失败时优雅降级到内置分析器
         fallback = _build_builtin_analyzer(effective_settings, mock_ai=mock_ai)
         report = await fallback.analyze(
             name,
             observations,
-            extra_context=knowledge_context,
+            extra_context=extra_context,
             knowledge_store=knowledge_store if knowledge_mounts else None,
             knowledge_mounts=knowledge_mounts,
+            plugin_store=plugin_store if plugin_mounts else None,
+            plugin_mounts=plugin_mounts,
         )
         note = f"[{engine} 引擎执行失败，已回退为内置分析器：{str(exc)[:300]}]"
         return report.model_copy(

@@ -12,12 +12,19 @@ from inno_scout.analyzer.base import BaseAnalyzer
 from inno_scout.knowledge import KnowledgeStore
 from inno_scout.knowledge.tools import register_knowledge_tools
 from inno_scout.models import Finding, Observation, PatrolReport, Severity
+from inno_scout.plugins import PluginStore
+from inno_scout.plugins.skills import (
+    build_plugin_skill_manifest,
+    register_plugin_skill_tools,
+    resolve_mounted_plugins,
+)
 
 SYSTEM_PROMPT = """你是一名资深 SRE 与应用安全工程师，负责对内部服务的自动化巡查数据进行综合研判。
 
 你会收到一批结构化的巡查观测数据（包含健康检查与安全巡查两类信号），也可以调用工具进一步查看失败项或单个服务的明细。
 当项目挂载了知识库时，你只会看到一份轻量参考清单（文档路径 + 20-80 字简介），不会自动看到全文；
 请根据简介判断相关性后，使用 list_mounted_knowledge / search_mounted_knowledge / read_knowledge_file 工具按需读取具体文档（服务器信息 / 运维 Runbook / 业务约束），再下结论。
+当项目挂载了插件技能时，你也只会看到一份轻量插件技能清单；请按需使用 list_mounted_plugins / read_plugin_skill / run_mounted_plugin 工具读取 Skill 文档并执行挂载插件，不要臆造其输出。
 请完成以下工作：
 1. 综合评估整体风险等级（ok / info / warning / critical）。
 2. 将异常或值得关注的问题提炼为清晰的 findings，避免机械重复原始字段；如果同一服务同时出现健康与安全异常，请指出潜在关联。
@@ -38,6 +45,8 @@ class PatrolDeps:
     observations: list[Observation]
     knowledge_store: KnowledgeStore | None = None
     knowledge_mounts: list[str] | None = None
+    plugin_store: PluginStore | None = None
+    plugin_mounts: list[int] | None = None
 
 
 def _create_patrol_agent(
@@ -84,6 +93,11 @@ def _create_patrol_agent(
         ]
 
     register_knowledge_tools(agent)
+    register_plugin_skill_tools(
+        agent,
+        get_store=lambda ctx: ctx.deps.plugin_store,
+        get_mounts=lambda ctx: ctx.deps.plugin_mounts or [],
+    )
     return agent
 
 
@@ -116,6 +130,8 @@ class OpenAIAnalyzer(BaseAnalyzer):
         extra_context: str = "",
         knowledge_store: KnowledgeStore | None = None,
         knowledge_mounts: list[str] | None = None,
+        plugin_store: PluginStore | None = None,
+        plugin_mounts: list[int] | None = None,
     ) -> PatrolReport:
         serialized = [obs.model_dump(mode="json") for obs in observations]
         user_prompt = (
@@ -131,12 +147,29 @@ class OpenAIAnalyzer(BaseAnalyzer):
                 "read_knowledge_file 工具读取具体文档）：\n"
                 f"{context}"
             )
+        mounts = list(plugin_mounts or [])
+        if plugin_store is not None and mounts:
+            try:
+                manifest = build_plugin_skill_manifest(
+                    resolve_mounted_plugins(plugin_store, mounts)
+                )
+            except Exception:  # noqa: BLE001 - 清单生成失败不阻断主流程
+                manifest = ""
+            if manifest and manifest not in user_prompt:
+                user_prompt += (
+                    "\n\n项目挂载插件技能参考清单（仅轻量元数据；"
+                    "请按需调用 list_mounted_plugins / read_plugin_skill / "
+                    "run_mounted_plugin 工具读取 Skill 文档并执行）：\n"
+                    f"{manifest}"
+                )
 
         deps = PatrolDeps(
             patrol_name=patrol_name,
             observations=observations,
             knowledge_store=knowledge_store,
             knowledge_mounts=list(knowledge_mounts or []),
+            plugin_store=plugin_store,
+            plugin_mounts=mounts,
         )
         result = await self._agent.run(user_prompt, deps=deps)
         payload = result.output

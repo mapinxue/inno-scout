@@ -43,6 +43,7 @@ class ProjectStore:
                     plan_json TEXT,
                     notification_json TEXT NOT NULL DEFAULT '{}',
                     knowledge_mounts_json TEXT NOT NULL DEFAULT '[]',
+                    plugin_mounts_json TEXT NOT NULL DEFAULT '[]',
                     runtime_engine TEXT NOT NULL DEFAULT 'builtin',
                     runner_id INTEGER,
                     last_run_at TEXT,
@@ -68,6 +69,10 @@ class ProjectStore:
                 conn.execute(
                     "ALTER TABLE projects ADD COLUMN runtime_engine TEXT NOT NULL DEFAULT 'builtin'"
                 )
+            if "plugin_mounts_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE projects ADD COLUMN plugin_mounts_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     @staticmethod
     def _clean_mounts(mounts: list[str] | None) -> list[str]:
@@ -81,12 +86,33 @@ class ProjectStore:
         return result
 
     @staticmethod
+    def _clean_plugin_mounts(mounts: list[int] | None) -> list[int]:
+        result: list[int] = []
+        seen: set[int] = set()
+        for mount in mounts or []:
+            try:
+                clean = int(mount)
+            except (TypeError, ValueError):
+                continue
+            if clean not in seen:
+                seen.add(clean)
+                result.append(clean)
+        return result
+
+    @staticmethod
+    def _parse_plugin_mounts(raw: Any) -> list[int]:
+        if isinstance(raw, list):
+            return ProjectStore._clean_plugin_mounts(raw)  # type: ignore[arg-type]
+        return []
+
+    @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ProjectRecord:
         questions_raw = json.loads(row["intake_questions_json"] or "[]")
         answers_raw = json.loads(row["intake_answers_json"] or "{}")
         plan_raw = json.loads(row["plan_json"]) if row["plan_json"] else None
         notif_raw = json.loads(row["notification_json"] or "{}")
         mounts_raw = json.loads(row["knowledge_mounts_json"] or "[]")
+        plugin_mounts_raw = json.loads(row["plugin_mounts_json"] or "[]")
 
         return ProjectRecord(
             id=int(row["id"]),
@@ -99,6 +125,7 @@ class ProjectStore:
             plan=ProjectPlan.model_validate(plan_raw) if plan_raw else None,
             notification=NotificationConfig.model_validate(notif_raw),
             knowledge_mounts=[str(m) for m in mounts_raw] if isinstance(mounts_raw, list) else [],
+            plugin_mounts=ProjectStore._parse_plugin_mounts(plugin_mounts_raw),
             runtime_engine=str(row["runtime_engine"] or "builtin"),
             runner_id=int(row["runner_id"]) if row["runner_id"] is not None else None,
             last_run_at=datetime.fromisoformat(row["last_run_at"]) if row["last_run_at"] else None,
@@ -116,18 +143,22 @@ class ProjectStore:
         role: str = "ops_patrol",
         goal: str = "",
         knowledge_mounts: list[str] | None = None,
+        plugin_mounts: list[int] | None = None,
         runtime_engine: str = "builtin",
     ) -> ProjectRecord:
         now_iso = datetime.now(UTC).isoformat()
         mounts_json = json.dumps(self._clean_mounts(knowledge_mounts), ensure_ascii=False)
+        plugin_mounts_json = json.dumps(
+            self._clean_plugin_mounts(plugin_mounts), ensure_ascii=False
+        )
         with self._connect() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO projects (
-                    name, role, goal, status, knowledge_mounts_json, runtime_engine,
-                    created_at, updated_at
+                    name, role, goal, status, knowledge_mounts_json, plugin_mounts_json,
+                    runtime_engine, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name.strip(),
@@ -135,6 +166,7 @@ class ProjectStore:
                     goal.strip(),
                     ProjectStatus.DRAFT.value,
                     mounts_json,
+                    plugin_mounts_json,
                     runtime_engine.strip() or "builtin",
                     now_iso,
                     now_iso,
@@ -166,6 +198,7 @@ class ProjectStore:
         name: str | None = None,
         goal: str | None = None,
         knowledge_mounts: list[str] | None = None,
+        plugin_mounts: list[int] | None = None,
         runtime_engine: str | None = None,
     ) -> ProjectRecord | None:
         current = self.get(project_id)
@@ -178,6 +211,11 @@ class ProjectStore:
             if knowledge_mounts is not None
             else current.knowledge_mounts
         )
+        new_plugin_mounts = (
+            self._clean_plugin_mounts(plugin_mounts)
+            if plugin_mounts is not None
+            else current.plugin_mounts
+        )
         new_engine = (
             (runtime_engine.strip() or "builtin")
             if runtime_engine is not None
@@ -188,14 +226,15 @@ class ProjectStore:
             conn.execute(
                 """
                 UPDATE projects
-                SET name = ?, goal = ?, knowledge_mounts_json = ?, runtime_engine = ?,
-                    updated_at = ?
+                SET name = ?, goal = ?, knowledge_mounts_json = ?, plugin_mounts_json = ?,
+                    runtime_engine = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     new_name,
                     new_goal,
                     json.dumps(new_mounts, ensure_ascii=False),
+                    json.dumps(new_plugin_mounts, ensure_ascii=False),
                     new_engine,
                     now_iso,
                     project_id,
@@ -210,6 +249,7 @@ class ProjectStore:
         name: str | None = None,
         goal: str | None = None,
         knowledge_mounts: list[str] | None = None,
+        plugin_mounts: list[int] | None = None,
         runtime_engine: str | None = None,
     ) -> ProjectRecord | None:
         return self.update_basic(
@@ -217,6 +257,7 @@ class ProjectStore:
             name=name,
             goal=goal,
             knowledge_mounts=knowledge_mounts,
+            plugin_mounts=plugin_mounts,
             runtime_engine=runtime_engine,
         )
 

@@ -8,6 +8,7 @@ from inno_scout.analyzer.base import BaseAnalyzer
 
 if TYPE_CHECKING:
     from inno_scout.knowledge import KnowledgeStore
+    from inno_scout.plugins import PluginStore
 from inno_scout.collectors.base import BaseCollector
 from inno_scout.config import PatrolConfig
 from inno_scout.models import Finding, Observation, PatrolReport
@@ -63,6 +64,8 @@ class PatrolRunner:
         extra_context: str = "",
         knowledge_store: KnowledgeStore | None = None,
         knowledge_mounts: list[str] | None = None,
+        plugin_store: PluginStore | None = None,
+        plugin_mounts: list[int] | None = None,
     ) -> PatrolOutcome:
         observations = await self.collect_all(config)
         return await self.process_observations(
@@ -74,6 +77,8 @@ class PatrolRunner:
             extra_context=extra_context,
             knowledge_store=knowledge_store,
             knowledge_mounts=knowledge_mounts,
+            plugin_store=plugin_store,
+            plugin_mounts=plugin_mounts,
         )
 
     async def process_observations(
@@ -87,6 +92,8 @@ class PatrolRunner:
         extra_context: str = "",
         knowledge_store: KnowledgeStore | None = None,
         knowledge_mounts: list[str] | None = None,
+        plugin_store: PluginStore | None = None,
+        plugin_mounts: list[int] | None = None,
     ) -> PatrolOutcome:
         analyze_kwargs: dict[str, object] = {}
         if (extra_context or "").strip():
@@ -94,6 +101,9 @@ class PatrolRunner:
         if knowledge_store is not None and knowledge_mounts:
             analyze_kwargs["knowledge_store"] = knowledge_store
             analyze_kwargs["knowledge_mounts"] = knowledge_mounts
+        if plugin_store is not None and plugin_mounts:
+            analyze_kwargs["plugin_store"] = plugin_store
+            analyze_kwargs["plugin_mounts"] = plugin_mounts
         report = await self.analyzer.analyze(
             config.patrol_name,
             observations,
