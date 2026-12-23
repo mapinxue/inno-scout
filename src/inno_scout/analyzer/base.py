@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
 from inno_scout.models import Observation, PatrolReport
+
+if TYPE_CHECKING:
+    from inno_scout.knowledge import KnowledgeStore
 
 
 class BaseAnalyzer(ABC):
@@ -17,8 +21,11 @@ class BaseAnalyzer(ABC):
         observations: list[Observation],
         *,
         extra_context: str = "",
+        knowledge_store: KnowledgeStore | None = None,
+        knowledge_mounts: list[str] | None = None,
     ) -> PatrolReport:
         """分析观测数据并生成结构化 PatrolReport。
 
-        extra_context 为项目挂载的知识库上下文（服务器信息 / 运维 Runbook / 约束）。
+        extra_context 为项目挂载知识库的轻量参考清单（路径 / 标题 / 20-80 字简介）；
+        knowledge_store + knowledge_mounts 用于按需调用知识读取工具（严格限制在挂载范围内）。
         """

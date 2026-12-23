@@ -443,8 +443,9 @@ def test_project_run_through_sandbox_queue_with_engine_and_knowledge(
         assert req.project_name == "订单服务值守"
         assert req.runtime_engine == "claude_code"
         assert req.dry_run is True
-        assert "### [Knowledge: ops/servers/prod.md]" in req.knowledge_context
-        assert "10.0.0.8" in req.knowledge_context
+        assert "`ops/servers/prod.md`" in req.knowledge_context
+        assert "### [Knowledge:" not in req.knowledge_context
+        assert req.knowledge_mounts == ["ops/servers/prod.md"]
         assert req.patrol_config["services"][0]["name"] == "order-api"
 
         queue_snapshot = client.get("/api/sandbox/queue", headers=headers).json()

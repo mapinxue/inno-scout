@@ -518,6 +518,127 @@ def _derive_summary(text: str, max_chars: int = 160) -> str:
     return compact[:max_chars].rstrip() + "…"
 
 
+DESCRIPTION_MIN_CHARS = 20
+DESCRIPTION_MAX_CHARS = 80
+
+_DESC_HEADING_RE = re.compile(r"^\s*##\s*文件描述\s*$", re.MULTILINE)
+_H2_HEADING_RE = re.compile(r"^\s*##\s+", re.MULTILINE)
+_DESC_BREAK_RE = re.compile(r"[。！？；.!?;，,、]")
+
+
+def _clean_description_text(text: str) -> str:
+    """清理描述文本中的 Markdown 标记与换行，得到单行纯文本。"""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    raw = re.sub(r"[*_`>]+", "", raw)
+    cleaned: list[str] = []
+    for line in raw.splitlines():
+        item = line.strip()
+        if not item:
+            continue
+        item = re.sub(r"^(?:[-*+•]|\d+[.、)）])\s*", "", item).strip()
+        item = item.strip("\"'“”‘’ ")
+        if item:
+            cleaned.append(item)
+    return re.sub(r"\s+", " ", " ".join(cleaned)).strip()
+
+
+def _truncate_description(text: str, *, max_len: int = DESCRIPTION_MAX_CHARS) -> str:
+    """把描述干净地截断到不超过 max_len（优先断在标点/词边界，避免生硬截断）。"""
+    clean = text.strip()
+    if len(clean) <= max_len:
+        return clean
+    head = clean[: max_len - 1]  # 为省略号预留 1 个字符
+    min_cut = int(max_len * 0.5)
+    cut = 0
+    for match in _DESC_BREAK_RE.finditer(head):
+        if match.end() >= min_cut:
+            cut = match.end()
+    if not cut:
+        space = head.rfind(" ")
+        if space >= min_cut:
+            cut = space
+    if not cut:
+        cut = len(head)
+    truncated = head[:cut].rstrip(" \t，,、；;：:").rstrip("。！？.!?")
+    if not truncated:
+        truncated = head.rstrip()
+    return f"{truncated}…"
+
+
+def _pad_description(text: str, *, title: str = "") -> str:
+    """确保描述落在 20-80 字符区间内。"""
+    clean = text.strip()
+    if not clean:
+        clean = f"{title.strip()}知识库参考文档" if title.strip() else "知识库参考文档"
+    if len(clean) < DESCRIPTION_MIN_CHARS and title.strip() and not clean.startswith(title.strip()):
+        clean = f"{title.strip()}：{clean}"
+    if len(clean) < DESCRIPTION_MIN_CHARS:
+        clean = clean.rstrip("。！？.!?；;，, ") + "，供 AI Agent 按需检索与参考。"
+    if len(clean) < DESCRIPTION_MIN_CHARS:
+        clean = clean + "（知识库参考文档）"
+    return _truncate_description(clean)
+
+
+def _derive_description_from_text(fallback_text: str, title: str = "") -> str:
+    """从原文 + 标题确定性派生一条 20-80 字描述。"""
+    _meta, body = split_frontmatter(fallback_text or "")
+    text = body.strip() or (fallback_text or "").strip()
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("```", "|", "---")):
+            continue
+        line = re.sub(r"^#{1,6}\s*", "", line)
+        line = re.sub(r"^(?:[-*+•]|\d+[.、)）])\s*", "", line).strip()
+        if len(line) >= 4:
+            lines.append(line)
+        if len(lines) >= 3:
+            break
+    base = _clean_description_text(" ".join(lines))
+    if not base:
+        return _pad_description("", title=title)
+    clean_title = title.strip()
+    combined = (
+        f"{clean_title}：{base}"
+        if clean_title and not base.startswith(clean_title)
+        else base
+    )
+    return _pad_description(_truncate_description(combined), title=clean_title)
+
+
+def normalize_short_description(
+    text: str,
+    fallback_text: str = "",
+    title: str = "",
+) -> str:
+    """把任意候选描述规整为干净的 20-80 字描述；候选为空时从原文确定性派生。"""
+    clean = _clean_description_text(text)
+    if clean:
+        return _pad_description(_truncate_description(clean), title=title)
+    return _derive_description_from_text(fallback_text, title)
+
+
+def extract_short_description(
+    analysis_md: str,
+    fallback_text: str = "",
+    title: str = "",
+) -> str:
+    """解析 AI 分析中的 `## 文件描述` 章节为 20-80 字描述；缺失时从原文确定性派生。"""
+    section = ""
+    source = analysis_md or ""
+    match = _DESC_HEADING_RE.search(source)
+    if match:
+        rest = source[match.end() :]
+        next_heading = _H2_HEADING_RE.search(rest)
+        section = rest[: next_heading.start()] if next_heading else rest
+    parsed = _clean_description_text(section)
+    if parsed:
+        return _pad_description(_truncate_description(parsed), title=title)
+    return normalize_short_description("", fallback_text=fallback_text, title=title)
+
+
 def _derive_tags(hint: str) -> list[str]:
     if not (hint or "").strip():
         return []
@@ -568,13 +689,18 @@ def deterministic_ai_analysis(
     title: str = "",
     hint: str = "",
 ) -> str:
-    """无 LLM 时的确定性 AI 分析兜底（仍输出完整四段式分析结构）。"""
+    """无 LLM 时的确定性 AI 分析兜底（仍输出完整五段式分析结构）。"""
     clean_text = (text or "").strip()
     points = _derive_key_points(clean_text, limit=8)
     entities = _extract_entities(clean_text, limit=12)
     rules = _extract_rules(clean_text, limit=8)
+    description = extract_short_description(
+        "",
+        fallback_text=clean_text,
+        title=title or _default_title(filename),
+    )
 
-    lines: list[str] = ["## 核心要点摘要", ""]
+    lines: list[str] = ["## 文件描述", "", description, "", "## 核心要点摘要", ""]
     if points:
         lines.extend(f"- {point}" for point in points)
     else:
@@ -732,7 +858,8 @@ AI_ANALYSIS_SYSTEM_PROMPT = """你是一名企业知识库分析专家，负责�
 
 输出要求（严格遵守）：
 1. 只输出 Markdown 正文，不要输出 YAML frontmatter、额外解释或代码围栏；
-2. 必须依次包含以下四个二级标题章节：
+2. 必须依次包含以下五个二级标题章节：
+   - ## 文件描述：用一句简洁中文（严格 20-80 个字符）概括「这是什么文档、包含什么核心信息、Agent 在什么场景下应该读取它」，供 Agent 快速判断是否需要深入阅读；不要换行、不要列多个要点
    - ## 核心要点摘要
    - ## 关键实体与参数
    - ## 规则、风险与约束

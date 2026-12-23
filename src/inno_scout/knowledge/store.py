@@ -15,6 +15,7 @@ from inno_scout.knowledge.models import (
     KnowledgeMountSummary,
     KnowledgeNode,
     KnowledgeNote,
+    KnowledgeReference,
 )
 
 _VALID_AI_STATUSES: set[str] = {"idle", "pending", "running", "ready", "failed"}
@@ -399,7 +400,26 @@ class KnowledgeStore:
             error=error,
             ai_engine=effective_engine,
         )
+        if (analysis_md or "").strip():
+            self._sync_summary_from_analysis(target, analysis_md)
         return self.get_note(normalized)
+
+    def _sync_summary_from_analysis(self, target: Path, analysis_md: str) -> None:
+        """把 AI 分析中的 `## 文件描述` 同步到主笔记 frontmatter 的 summary（正文保持不变）。"""
+        from inno_scout.knowledge.extractor import extract_short_description
+
+        try:
+            raw = target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        meta, body = split_frontmatter(raw)
+        title = str(meta.get("title") or "").strip() or target.stem
+        description = extract_short_description(analysis_md, fallback_text=body, title=title)
+        if not description:
+            return
+        updated_meta = dict(meta)
+        updated_meta["summary"] = description
+        _atomic_write(target, render_frontmatter(updated_meta, body))
 
     def _move_sidecar(self, old_rel: str, new_rel: str) -> None:
         old_ai = self._sidecar_path(old_rel)
@@ -616,12 +636,8 @@ class KnowledgeStore:
                 return candidate, [candidate]
         return rel, []
 
-    def resolve_mounts(
-        self,
-        mounts: list[str],
-        max_chars: int = 24000,
-    ) -> KnowledgeMountSummary:
-        """解析项目 / 合同审查挂载：支持文件夹（递归）与单个 .md 文件，缺失路径优雅跳过。"""
+    def _resolve_mounted_files(self, mounts: list[str]) -> tuple[list[str], list[str]]:
+        """解析挂载路径为去重后的 (resolved_mounts, files)。"""
         resolved_mounts: list[str] = []
         seen_mounts: set[str] = set()
         files: list[str] = []
@@ -642,51 +658,244 @@ class KnowledgeStore:
                 if rel not in seen_files:
                     seen_files.add(rel)
                     files.append(rel)
+        return resolved_mounts, files
 
+    @staticmethod
+    def _description_for_note(note: KnowledgeNote) -> str:
+        from inno_scout.knowledge.extractor import normalize_short_description
+
+        return normalize_short_description(
+            note.summary,
+            fallback_text=note.body or note.content,
+            title=note.title,
+        )
+
+    def _build_reference(self, rel: str) -> KnowledgeReference | None:
+        try:
+            note = self.get_note(rel)
+        except (OSError, ValueError):
+            return None
+        has_ai = bool(note.ai_analysis.strip())
+        return KnowledgeReference(
+            path=rel,
+            title=note.title or note.name or rel,
+            description=self._description_for_note(note),
+            has_ai_analysis=has_ai,
+            ai_path=(note.ai_path or f".ai/{rel}") if has_ai else "",
+            size_bytes=note.size_bytes,
+        )
+
+    @staticmethod
+    def _render_manifest(references: list[KnowledgeReference]) -> str:
+        header = (
+            "## 知识库挂载参考清单\n\n"
+            "> 以下仅为已挂载知识文档的轻量索引（路径 / 标题 / 20-80 字简介），未展开全文。\n"
+            "> 请先根据简介判断相关性，再按需读取："
+            "内置 Agent 可调用 list_mounted_knowledge / search_mounted_knowledge / "
+            "read_knowledge_file(path, part)；CLI Agent 可直接读取工作区 knowledge/INDEX.md、"
+            "knowledge/ai/<path> 与 knowledge/files/<path>。\n"
+            "> 仅引用实际读取到的内容，不要臆造。"
+        )
+        if not references:
+            return header.rstrip()
+        lines = [header]
+        for ref in references:
+            ai_label = ref.ai_path or "无"
+            lines.append(
+                f"- `{ref.path}` | 标题：{ref.title} | 简介：{ref.description} | AI分析：{ai_label}"
+            )
+        return "\n".join(lines).rstrip()
+
+    def resolve_mounts(
+        self,
+        mounts: list[str],
+        max_chars: int = 8000,
+    ) -> KnowledgeMountSummary:
+        """解析项目 / 合同审查挂载：输出轻量 Reference Manifest（不展开原文）。"""
+        resolved_mounts, files = self._resolve_mounted_files(mounts)
         limit = max(0, int(max_chars))
-        blocks: list[str] = []
-        included: list[str] = []
-        total_chars = 0
 
-        for rel in files:
+        references: list[KnowledgeReference] = []
+        context_markdown = ""
+        if limit > 0:
+            header = self._render_manifest([])
+            if len(header) < limit:
+                # 先构建全部引用，再按 max_chars 逐条装入清单
+                all_refs = [ref for ref in (self._build_reference(rel) for rel in files) if ref]
+                used = len(header)
+                included: list[KnowledgeReference] = []
+                for ref in all_refs:
+                    entry = (
+                        f"- `{ref.path}` | 标题：{ref.title} | 简介：{ref.description} | "
+                        f"AI分析：{ref.ai_path or '无'}"
+                    )
+                    added = 1 + len(entry)  # 换行 + 条目
+                    if used + added > limit:
+                        break
+                    used += added
+                    included.append(ref)
+                references = included
+                if references:
+                    context_markdown = self._render_manifest(references)
+                    if len(context_markdown) > limit:
+                        context_markdown = context_markdown[:limit]
+
+        return KnowledgeMountSummary(
+            mounts=resolved_mounts,
+            file_count=len(references),
+            total_chars=len(context_markdown),
+            files=[ref.path for ref in references],
+            context_markdown=context_markdown,
+            references=references,
+        )
+
+    # --- scoped on-demand access (strictly limited to mounted files) ---
+
+    def _mounted_file_set(self, mounts: list[str]) -> set[str]:
+        _resolved, files = self._resolve_mounted_files(mounts)
+        return set(files)
+
+    def read_mounted_file(
+        self,
+        mounts: list[str],
+        rel_path: str,
+        part: str = "analysis",
+        max_chars: int = 12000,
+    ) -> dict[str, Any]:
+        """按需读取已挂载文件；未挂载文件一律拒绝（严格作用域隔离）。"""
+        if part not in {"analysis", "original", "both"}:
+            raise ValueError("part 仅支持 analysis / original / both")
+        normalized = _normalize_note_path(rel_path)
+        allowed = self._mounted_file_set(mounts)
+        if normalized not in allowed:
+            raise ValueError(f"文件未挂载，拒绝访问: {rel_path}")
+        note = self.get_note(normalized)
+        original = note.body.strip() or note.content.strip()
+        analysis = note.ai_analysis.strip()
+        if part == "analysis":
+            content = analysis or original
+        elif part == "original":
+            content = original
+        else:
+            blocks: list[str] = []
+            if analysis:
+                blocks.append(
+                    f"## AI 分析（{note.ai_path or f'.ai/{normalized}'}）\n\n{analysis}"
+                )
+            else:
+                blocks.append("## AI 分析\n\n（暂无 AI 分析）")
+            blocks.append(f"## 原文件提取全文\n\n{original}")
+            content = "\n\n".join(blocks)
+        truncated = False
+        if max_chars and max_chars > 0 and len(content) > max_chars:
+            content = content[:max_chars]
+            truncated = True
+        return {
+            "path": normalized,
+            "title": note.title or note.name or normalized,
+            "description": self._description_for_note(note),
+            "part": part,
+            "content": content,
+            "has_ai_analysis": bool(analysis),
+            "ai_path": (note.ai_path or f".ai/{normalized}") if analysis else "",
+            "truncated": truncated,
+        }
+
+    def search_mounted_files(
+        self,
+        mounts: list[str],
+        query: str,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """在已挂载文件的 `.ai/` 分析与原始正文中做大小写不敏感检索。"""
+        raw_query = (query or "").strip()
+        tokens = [tok for tok in re.split(r"\s+", raw_query.lower()) if tok]
+        if not tokens or limit <= 0:
+            return []
+        full_query = raw_query.lower()
+        _resolved, files = self._resolve_mounted_files(mounts)
+
+        ranked: list[tuple[int, int, dict[str, Any]]] = []
+        for order, rel in enumerate(files):
             try:
                 note = self.get_note(rel)
             except (OSError, ValueError):
                 continue
-            if note.ai_analysis.strip():
-                ai_path = note.ai_path or f".ai/{rel}"
-                body_text = note.body.strip() or note.content.strip()
-                block = (
-                    f"### [Knowledge: {rel}]\n"
-                    f"#### AI 提炼要点与分析 (linked: {ai_path})\n"
-                    f"{note.ai_analysis.strip()}\n\n"
-                    f"#### 原文件提取全文\n"
-                    f"{body_text}"
+            sources: list[tuple[str, str]] = []
+            analysis = note.ai_analysis.strip()
+            if analysis:
+                sources.append(("analysis", analysis))
+            body = note.body.strip() or note.content.strip()
+            if body:
+                sources.append(("original", body))
+            matched_in: list[str] = []
+            best_rank = 99
+            snippet = ""
+            for source_name, text in sources:
+                lower = text.lower()
+                pos = lower.find(full_query)
+                rank = 0 if pos >= 0 else 1
+                if pos < 0:
+                    positions = [lower.find(tok) for tok in tokens]
+                    if any(p < 0 for p in positions):
+                        continue
+                    pos = min(positions)
+                matched_in.append(source_name)
+                if rank < best_rank or (rank == best_rank and not snippet):
+                    best_rank = rank
+                    start = max(0, pos - 40)
+                    end = min(len(text), pos + 120)
+                    fragment = re.sub(r"\s+", " ", text[start:end]).strip()
+                    if start > 0:
+                        fragment = f"…{fragment}"
+                    if end < len(text):
+                        fragment = f"{fragment}…"
+                    snippet = fragment
+            if not snippet:
+                continue
+            matched_label = (
+                "both"
+                if len(matched_in) > 1
+                else (matched_in[0] if matched_in else "original")
+            )
+            ranked.append(
+                (
+                    best_rank,
+                    order,
+                    {
+                        "path": rel,
+                        "title": note.title or note.name or rel,
+                        "description": self._description_for_note(note),
+                        "snippet": snippet,
+                        "matched_in": matched_label,
+                    },
                 )
-            else:
-                block = f"### [Knowledge: {rel}]\n{note.content.strip()}"
-            separator = "\n\n" if blocks else ""
-            remaining = limit - total_chars - len(separator)
-            if remaining <= 0:
-                break
-            if len(block) > remaining:
-                header = f"### [Knowledge: {rel}]\n"
-                if remaining <= len(header):
-                    break
-                block = block[:remaining]
-                blocks.append(block)
-                included.append(rel)
-                total_chars += len(separator) + len(block)
-                break
-            blocks.append(block)
-            included.append(rel)
-            total_chars += len(separator) + len(block)
+            )
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in ranked[:limit]]
 
-        context_markdown = "\n\n".join(blocks)
-        return KnowledgeMountSummary(
-            mounts=resolved_mounts,
-            file_count=len(included),
-            total_chars=len(context_markdown),
-            files=included,
-            context_markdown=context_markdown,
+    def materialize_mounted_workspace(self, mounts: list[str], dest_dir: Path) -> Path:
+        """把挂载知识物化到工作区目录（INDEX.md + files/<path> + ai/<path>），供 CLI 引擎自主读取。"""
+        dest = Path(dest_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        summary = self.resolve_mounts(mounts)
+        index_text = summary.context_markdown or self._render_manifest([])
+        index_text += (
+            "\n\n### 工作区目录结构\n"
+            "- `files/<path>`：原文件提取的完整 Markdown\n"
+            "- `ai/<path>`：对应的 AI 分析（若存在）\n"
         )
+        (dest / "INDEX.md").write_text(index_text, encoding="utf-8")
+        for ref in summary.references:
+            try:
+                note = self.get_note(ref.path)
+            except (OSError, ValueError):
+                continue
+            files_target = dest / "files" / ref.path
+            files_target.parent.mkdir(parents=True, exist_ok=True)
+            files_target.write_text(note.content, encoding="utf-8")
+            if ref.has_ai_analysis and note.ai_analysis.strip():
+                ai_target = dest / "ai" / ref.path
+                ai_target.parent.mkdir(parents=True, exist_ok=True)
+                ai_target.write_text(note.ai_analysis.strip() + "\n", encoding="utf-8")
+        return dest

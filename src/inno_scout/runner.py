@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from inno_scout.analyzer.base import BaseAnalyzer
+
+if TYPE_CHECKING:
+    from inno_scout.knowledge import KnowledgeStore
 from inno_scout.collectors.base import BaseCollector
 from inno_scout.config import PatrolConfig
 from inno_scout.models import Finding, Observation, PatrolReport
@@ -57,6 +61,8 @@ class PatrolRunner:
         notify_on_ok: bool = False,
         project_id: int | None = None,
         extra_context: str = "",
+        knowledge_store: KnowledgeStore | None = None,
+        knowledge_mounts: list[str] | None = None,
     ) -> PatrolOutcome:
         observations = await self.collect_all(config)
         return await self.process_observations(
@@ -66,6 +72,8 @@ class PatrolRunner:
             notify_on_ok=notify_on_ok,
             project_id=project_id,
             extra_context=extra_context,
+            knowledge_store=knowledge_store,
+            knowledge_mounts=knowledge_mounts,
         )
 
     async def process_observations(
@@ -77,15 +85,20 @@ class PatrolRunner:
         notify_on_ok: bool = False,
         project_id: int | None = None,
         extra_context: str = "",
+        knowledge_store: KnowledgeStore | None = None,
+        knowledge_mounts: list[str] | None = None,
     ) -> PatrolOutcome:
+        analyze_kwargs: dict[str, object] = {}
         if (extra_context or "").strip():
-            report = await self.analyzer.analyze(
-                config.patrol_name,
-                observations,
-                extra_context=extra_context,
-            )
-        else:
-            report = await self.analyzer.analyze(config.patrol_name, observations)
+            analyze_kwargs["extra_context"] = extra_context
+        if knowledge_store is not None and knowledge_mounts:
+            analyze_kwargs["knowledge_store"] = knowledge_store
+            analyze_kwargs["knowledge_mounts"] = knowledge_mounts
+        report = await self.analyzer.analyze(
+            config.patrol_name,
+            observations,
+            **analyze_kwargs,  # type: ignore[arg-type]
+        )
         self.state_store.record_run(report, observations, project_id=project_id)
 
         actionable = report.actionable_findings

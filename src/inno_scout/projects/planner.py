@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
@@ -17,6 +18,8 @@ from inno_scout.config import (
     SecurityCheckConfig,
     ServiceTarget,
 )
+from inno_scout.knowledge import KnowledgeStore
+from inno_scout.knowledge.tools import register_knowledge_tools
 from inno_scout.projects.models import (
     IntakeField,
     OutputSpec,
@@ -28,6 +31,8 @@ from inno_scout.projects.models import (
 INTAKE_SYSTEM_PROMPT = """你是一名资深运维架构师与 AI Agent 编排顾问。
 管理员刚刚创建了一个无人值守的运维值守项目，并描述了项目目标。
 请分析该目标，判断启动无人值守巡查前必须向管理员索取哪些关键信息。
+当项目挂载了知识库时，你只会看到一份轻量参考清单（文档路径 + 20-80 字简介），不会自动看到全文；
+请根据简介判断相关性后，使用 list_mounted_knowledge / search_mounted_knowledge / read_knowledge_file 工具按需读取服务器清单、运维手册或规范文档，再提出问题。
 要求：
 1. 必须包含 key 为 "services"（field_type="textarea"，每行一个服务，格式：服务名|URL|健康检查路径）和 "interval_minutes"（field_type="number"，巡查频率分钟）两个核心字段，方便后续自动生成可执行巡查计划。
 2. 总共 4 到 6 个高价值中文问题，简洁务实，给出合理的 placeholder 与默认值。
@@ -39,7 +44,15 @@ PLAN_SYSTEM_PROMPT = """你是一名资深 SRE 与 AI Agent 调度规划师。
 - interval_minutes：建议的值守周期（分钟，正整数）；
 - tasks：2-5 条具体可执行的健康与安全巡查任务；
 - output_spec：限定长期值守输出语言、风格、最低告警等级与附加约束。
+当项目挂载了知识库时，你只会看到一份轻量参考清单（文档路径 + 20-80 字简介），不会自动看到全文；
+请使用 list_mounted_knowledge / search_mounted_knowledge / read_knowledge_file 工具按需读取相关文档，使行程与约束贴合实际运维手册与规范。
 """
+
+
+@dataclass
+class _PlannerDeps:
+    knowledge_store: KnowledgeStore | None = None
+    knowledge_mounts: list[str] | None = None
 
 
 class _IntakePayload(BaseModel):
@@ -199,7 +212,12 @@ def _knowledge_block(knowledge_context: str) -> str:
     context = (knowledge_context or "").strip()
     if not context:
         return ""
-    return f"\n\n参考知识库（项目挂载的内部知识文档，请结合其中的服务器信息 / 运维手册 / 规范约束）：\n{context}"
+    return (
+        "\n\n参考知识库挂载清单（轻量索引，仅路径 / 标题 / 20-80 字简介，未展开全文；"
+        "请按需调用 list_mounted_knowledge / search_mounted_knowledge / "
+        "read_knowledge_file 工具读取具体文档）：\n"
+        f"{context}"
+    )
 
 
 class ProjectPlanner:
@@ -211,12 +229,14 @@ class ProjectPlanner:
         *,
         mock_ai: bool = False,
         settings_provider: Callable[[], AppSettings] | None = None,
+        knowledge_store: KnowledgeStore | None = None,
     ) -> None:
         self.settings = settings
         self.mock_ai = mock_ai
         self._settings_provider = settings_provider
-        self._intake_agent: Agent[None, _IntakePayload] | None = None
-        self._plan_agent: Agent[None, _PlanPayload] | None = None
+        self._knowledge_store = knowledge_store
+        self._intake_agent: Agent[_PlannerDeps, _IntakePayload] | None = None
+        self._plan_agent: Agent[_PlannerDeps, _PlanPayload] | None = None
         self._agents_key: tuple[str, str, str, float] | None = None
 
     def _effective_settings(self) -> AppSettings:
@@ -227,7 +247,12 @@ class ProjectPlanner:
                 return self.settings
         return self.settings
 
-    def _get_agents(self) -> tuple[Agent[None, _IntakePayload] | None, Agent[None, _PlanPayload] | None]:
+    def _get_agents(
+        self,
+    ) -> tuple[
+        Agent[_PlannerDeps, _IntakePayload] | None,
+        Agent[_PlannerDeps, _PlanPayload] | None,
+    ]:
         """每次调用按最新统一模型配置构建 / 复用 Agent（UI 保存后零重启生效）。"""
         settings = self._effective_settings()
         if self.mock_ai or not bool(settings.llm_api_key.strip()):
@@ -246,22 +271,38 @@ class ProjectPlanner:
             model=settings.llm_model,
             timeout_seconds=settings.llm_timeout_seconds,
         )
-        self._intake_agent = Agent(
+        intake_agent: Agent[_PlannerDeps, _IntakePayload] = Agent(
             model=chat_model,
+            deps_type=_PlannerDeps,
             output_type=_IntakePayload,
             instructions=INTAKE_SYSTEM_PROMPT,
             retries=2,
             model_settings={"temperature": 0.2},
         )
-        self._plan_agent = Agent(
+        plan_agent: Agent[_PlannerDeps, _PlanPayload] = Agent(
             model=chat_model,
+            deps_type=_PlannerDeps,
             output_type=_PlanPayload,
             instructions=PLAN_SYSTEM_PROMPT,
             retries=2,
             model_settings={"temperature": 0.2},
         )
+        register_knowledge_tools(intake_agent)
+        register_knowledge_tools(plan_agent)
+        self._intake_agent = intake_agent
+        self._plan_agent = plan_agent
         self._agents_key = signature
         return self._intake_agent, self._plan_agent
+
+    def _deps(
+        self,
+        knowledge_store: KnowledgeStore | None,
+        knowledge_mounts: list[str] | None,
+    ) -> _PlannerDeps:
+        return _PlannerDeps(
+            knowledge_store=knowledge_store or self._knowledge_store,
+            knowledge_mounts=list(knowledge_mounts or []),
+        )
 
     async def generate_intake_questions(
         self,
@@ -269,6 +310,8 @@ class ProjectPlanner:
         goal: str,
         *,
         knowledge_context: str = "",
+        knowledge_store: KnowledgeStore | None = None,
+        knowledge_mounts: list[str] | None = None,
     ) -> list[IntakeField]:
         fallback = _default_ops_questions(goal)
         intake_agent, _ = self._get_agents()
@@ -277,7 +320,13 @@ class ProjectPlanner:
 
         user_prompt = f"项目名称：{project.name}\nAgent 角色：{project.role}\n项目目标：{goal}{_knowledge_block(knowledge_context)}"
         try:
-            result = await intake_agent.run(user_prompt)
+            result = await intake_agent.run(
+                user_prompt,
+                deps=self._deps(
+                    knowledge_store,
+                    knowledge_mounts if knowledge_mounts is not None else project.knowledge_mounts,
+                ),
+            )
             parsed = list(result.output.questions)
             keys = {q.key for q in parsed}
             if "services" not in keys:
@@ -294,6 +343,8 @@ class ProjectPlanner:
         answers: dict[str, Any],
         *,
         knowledge_context: str = "",
+        knowledge_store: KnowledgeStore | None = None,
+        knowledge_mounts: list[str] | None = None,
     ) -> ProjectPlan:
         patrol_config = parse_services_from_answers(project.name, answers)
         try:
@@ -344,7 +395,13 @@ class ProjectPlanner:
             f"{_knowledge_block(knowledge_context)}"
         )
         try:
-            result = await plan_agent.run(user_prompt)
+            result = await plan_agent.run(
+                user_prompt,
+                deps=self._deps(
+                    knowledge_store,
+                    knowledge_mounts if knowledge_mounts is not None else project.knowledge_mounts,
+                ),
+            )
             payload = result.output
             return ProjectPlan(
                 summary=payload.summary or default_plan.summary,

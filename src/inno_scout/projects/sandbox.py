@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from inno_scout.ai import ModelConfig, ModelConfigStore
 from inno_scout.analyzer import BaseAnalyzer, MockAnalyzer, OpenAIAnalyzer
@@ -20,6 +20,7 @@ from inno_scout.collectors import DEFAULT_COLLECTORS
 from inno_scout.config import AppSettings, PatrolConfig
 from inno_scout.engines import CLI_ENGINE_KINDS, create_cli_engine
 from inno_scout.engines.proc import run_cli_process
+from inno_scout.knowledge import KnowledgeStore
 from inno_scout.models import Observation, PatrolReport
 
 VALID_RUNTIME_ENGINES: tuple[str, ...] = ("builtin", *CLI_ENGINE_KINDS)
@@ -55,7 +56,9 @@ _SANDBOX_ENV_KEYS: tuple[str, ...] = (
 
 CLI_PROMPT = (
     "请阅读当前目录下的 OBSERVATIONS.json（巡查观测数据）、OUTPUT_SCHEMA.json（输出 JSON Schema）"
-    "以及若存在的 KNOWLEDGE.md（项目挂载知识库），综合研判服务健康与安全状况，"
+    "以及若存在的 knowledge/INDEX.md（项目挂载知识库的轻量参考清单，仅路径与简介）；"
+    "再根据清单用文件/检索工具按需读取 knowledge/ai/<path>（AI 提炼分析）或 "
+    "knowledge/files/<path>（原文件完整 Markdown），综合研判服务健康与安全状况，"
     "最终只输出符合 OUTPUT_SCHEMA.json 的 JSON。"
 )
 
@@ -70,6 +73,7 @@ class ProjectSandboxRequest(BaseModel):
     patrol_config: dict[str, Any] = {}
     output_spec: dict[str, Any] = {}
     knowledge_context: str = ""
+    knowledge_mounts: list[str] = Field(default_factory=list)
     dry_run: bool = False
     observations: list[dict[str, Any]] | None = None
 
@@ -142,7 +146,15 @@ def _build_cli_prompt(
         [o.model_dump(mode="json") for o in observations], ensure_ascii=False, indent=2
     )
     knowledge = (req.knowledge_context or "").strip()
-    knowledge_section = f"\n\n===== KNOWLEDGE =====\n{knowledge}" if knowledge else ""
+    knowledge_section = ""
+    if knowledge:
+        knowledge_section = (
+            "\n\n===== KNOWLEDGE INDEX (lightweight manifest) =====\n"
+            f"{knowledge}\n"
+            "提示：当前工作区 knowledge/ 目录已物化挂载文档："
+            "knowledge/INDEX.md 为索引，knowledge/ai/<path> 为 AI 提炼分析，"
+            "knowledge/files/<path> 为原文件完整 Markdown；请按需自行读取相关文件，不要臆造。"
+        )
     goal_section = f"\n项目目标：{req.goal}" if req.goal.strip() else ""
     return (
         "你是资深 SRE 与应用安全工程师，请根据以下服务巡查观测数据与项目知识库，"
@@ -167,6 +179,8 @@ async def _run_cli_engine(
     engine: str,
     name: str,
     model_cfg: ModelConfig,
+    *,
+    knowledge_store: KnowledgeStore | None = None,
 ) -> PatrolReport:
     schema = PatrolReport.model_json_schema()
     model = _cli_model(settings, engine)
@@ -199,6 +213,13 @@ async def _run_cli_engine(
         knowledge = (req.knowledge_context or "").strip()
         if knowledge:
             (workdir / "KNOWLEDGE.md").write_text(knowledge, encoding="utf-8")
+        if knowledge_store is not None and req.knowledge_mounts:
+            try:
+                knowledge_store.materialize_mounted_workspace(
+                    req.knowledge_mounts, workdir / "knowledge"
+                )
+            except Exception:  # noqa: BLE001 - 物化失败不阻断主流程
+                pass
         (workdir / "OUTPUT_SCHEMA.json").write_text(
             json.dumps(schema, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -229,6 +250,7 @@ async def execute_project_analysis(
     req: ProjectSandboxRequest,
     *,
     mock_ai: bool = False,
+    knowledge_root: Path | None = None,
 ) -> PatrolReport:
     """执行一次项目巡查分析（内置多引擎 / codex / claude_code）。"""
     config = PatrolConfig.model_validate(req.patrol_config or {})
@@ -243,6 +265,19 @@ async def execute_project_analysis(
     model_cfg = model_store.resolve(settings)
     effective_settings = model_store.apply_to_settings(settings, model_cfg)
 
+    # 知识库：默认位于 state_db 同级的 knowledge/（沙箱内为 data_root/knowledge）
+    store_root = Path(knowledge_root) if knowledge_root is not None else (
+        settings.state_db_path.parent / "knowledge"
+    )
+    knowledge_store = KnowledgeStore(store_root)
+    knowledge_mounts = list(req.knowledge_mounts or [])
+    knowledge_context = (req.knowledge_context or "").strip()
+    if not knowledge_context and knowledge_mounts:
+        try:
+            knowledge_context = knowledge_store.resolve_mounts(knowledge_mounts).context_markdown
+        except Exception:  # noqa: BLE001 - 解析失败时优雅降级为空
+            knowledge_context = ""
+
     if req.observations is not None:
         observations = [Observation.model_validate(item) for item in req.observations]
     else:
@@ -250,7 +285,13 @@ async def execute_project_analysis(
 
     if engine == "builtin" or mock_ai:
         analyzer = _build_builtin_analyzer(effective_settings, mock_ai=mock_ai)
-        report = await analyzer.analyze(name, observations, extra_context=req.knowledge_context)
+        report = await analyzer.analyze(
+            name,
+            observations,
+            extra_context=knowledge_context,
+            knowledge_store=knowledge_store if knowledge_mounts else None,
+            knowledge_mounts=knowledge_mounts,
+        )
         if engine != "builtin":
             report = report.model_copy(
                 update={
@@ -265,12 +306,22 @@ async def execute_project_analysis(
 
     try:
         return await _run_cli_engine(
-            effective_settings, req, observations, engine, name, model_cfg
+            effective_settings,
+            req,
+            observations,
+            engine,
+            name,
+            model_cfg,
+            knowledge_store=knowledge_store,
         )
     except Exception as exc:  # noqa: BLE001 - CLI 失败时优雅降级到内置分析器
         fallback = _build_builtin_analyzer(effective_settings, mock_ai=mock_ai)
         report = await fallback.analyze(
-            name, observations, extra_context=req.knowledge_context
+            name,
+            observations,
+            extra_context=knowledge_context,
+            knowledge_store=knowledge_store if knowledge_mounts else None,
+            knowledge_mounts=knowledge_mounts,
         )
         note = f"[{engine} 引擎执行失败，已回退为内置分析器：{str(exc)[:300]}]"
         return report.model_copy(
@@ -305,7 +356,12 @@ def run_project_sandbox_job(
                 update={"state_db_path": data_path / "scout_state.db"}
             )
         report = asyncio.run(
-            execute_project_analysis(settings, request, mock_ai=settings.mock_ai)
+            execute_project_analysis(
+                settings,
+                request,
+                mock_ai=settings.mock_ai,
+                knowledge_root=data_path / "knowledge",
+            )
         )
         payload: dict[str, Any] = {
             "ok": True,

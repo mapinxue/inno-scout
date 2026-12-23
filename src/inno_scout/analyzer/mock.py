@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from inno_scout.analyzer.base import BaseAnalyzer
 from inno_scout.models import CheckCategory, Finding, Observation, PatrolReport, Severity
+
+if TYPE_CHECKING:
+    from inno_scout.knowledge import KnowledgeStore
 
 
 class MockAnalyzer(BaseAnalyzer):
@@ -15,6 +20,8 @@ class MockAnalyzer(BaseAnalyzer):
         observations: list[Observation],
         *,
         extra_context: str = "",
+        knowledge_store: KnowledgeStore | None = None,
+        knowledge_mounts: list[str] | None = None,
     ) -> PatrolReport:
         findings: list[Finding] = []
         max_severity = Severity.OK

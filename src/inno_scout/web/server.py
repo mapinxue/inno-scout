@@ -304,6 +304,8 @@ class _DynamicAnalyzer(BaseAnalyzer):
         observations: list[Observation],
         *,
         extra_context: str = "",
+        knowledge_store: KnowledgeStore | None = None,
+        knowledge_mounts: list[str] | None = None,
     ) -> Any:
         settings = self._settings_provider()
         analyzer = _build_analyzer(
@@ -314,6 +316,8 @@ class _DynamicAnalyzer(BaseAnalyzer):
             patrol_name,
             observations,
             extra_context=extra_context,
+            knowledge_store=knowledge_store,
+            knowledge_mounts=knowledge_mounts,
         )
 
 
@@ -523,6 +527,7 @@ class ServerRuntime:
                 patrol_config=patrol_config.model_dump(mode="json"),
                 output_spec=project.plan.output_spec.model_dump(mode="json"),
                 knowledge_context=knowledge_context,
+                knowledge_mounts=list(project.knowledge_mounts),
                 dry_run=effective_dry_run,
             )
 
@@ -571,6 +576,8 @@ class ServerRuntime:
                 observations: list[Observation],
                 *,
                 extra_context: str = "",
+                knowledge_store: KnowledgeStore | None = None,
+                knowledge_mounts: list[str] | None = None,
             ) -> Any:
                 return report
 
@@ -645,6 +652,8 @@ class ServerRuntime:
             notify_on_ok=task.notify_on_ok,
             project_id=project.id,
             extra_context=knowledge_context,
+            knowledge_store=self.knowledge_store,
+            knowledge_mounts=list(project.knowledge_mounts),
         )
         self.runner_store.complete_task(task_id, status=RunnerTaskStatus.COMPLETED)
         self.project_store.record_execution(
@@ -692,13 +701,14 @@ def create_app(
         app_settings.state_db_path,
         master_secret=app_settings.internal_api_token or app_settings.admin_password,
     )
+    knowledge_store = KnowledgeStore(app_settings.state_db_path.parent / "knowledge")
     planner = ProjectPlanner(
         app_settings,
         mock_ai=mock_ai,
         settings_provider=effective_settings,
+        knowledge_store=knowledge_store,
     )
     notifiers = _build_notifiers(app_settings)
-    knowledge_store = KnowledgeStore(app_settings.state_db_path.parent / "knowledge")
     knowledge_extractor = KnowledgeExtractor(
         app_settings,
         mock_ai=mock_ai,
@@ -1125,7 +1135,11 @@ def create_app(
             raise HTTPException(status_code=400, detail="请先描述该项目要做什么")
         knowledge_context = runtime.resolve_knowledge_context(project.knowledge_mounts)
         questions = await runtime.planner.generate_intake_questions(
-            project, goal, knowledge_context=knowledge_context
+            project,
+            goal,
+            knowledge_context=knowledge_context,
+            knowledge_store=runtime.knowledge_store,
+            knowledge_mounts=list(project.knowledge_mounts),
         )
         updated = runtime.project_store.save_intake_questions(
             project_id,
@@ -1146,7 +1160,11 @@ def create_app(
             raise HTTPException(status_code=404, detail="项目不存在")
         knowledge_context = runtime.resolve_knowledge_context(project.knowledge_mounts)
         plan = await runtime.planner.generate_plan(
-            project, req.answers, knowledge_context=knowledge_context
+            project,
+            req.answers,
+            knowledge_context=knowledge_context,
+            knowledge_store=runtime.knowledge_store,
+            knowledge_mounts=list(project.knowledge_mounts),
         )
         updated = runtime.project_store.save_plan(
             project_id,

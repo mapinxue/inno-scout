@@ -48,11 +48,23 @@ class KnowledgeNote(BaseModel):
     ai_path: str = ""  # 相对路径，如 .ai/ops/prod.md（存在分析时）
 
 
+class KnowledgeReference(BaseModel):
+    """挂载索引中的单篇知识文档引用（轻量：仅路径 / 标题 / 20-80 字简介）。"""
+
+    path: str
+    title: str
+    description: str
+    has_ai_analysis: bool = False
+    ai_path: str = ""
+    size_bytes: int = 0
+
+
 class KnowledgeMountSummary(BaseModel):
-    """挂载到项目 / 合同审查的解析结果。"""
+    """挂载到项目 / 合同审查的解析结果（轻量参考清单，不展开全文）。"""
 
     mounts: list[str] = Field(default_factory=list)
     file_count: int = 0
     total_chars: int = 0
     files: list[str] = Field(default_factory=list)
     context_markdown: str = ""
+    references: list[KnowledgeReference] = Field(default_factory=list)

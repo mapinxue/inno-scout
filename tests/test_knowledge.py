@@ -615,12 +615,18 @@ def test_resolve_mounts_folder_file_dedup_and_missing(tmp_path: Path) -> None:
     assert summary.files == ["docs/a.md", "docs/sub/b.md", "c.md"]
     assert summary.file_count == 3
     assert summary.mounts == ["docs", "docs/a.md", "c.md"]
-    assert summary.context_markdown.count("### [Knowledge: docs/a.md]") == 1
-    assert "### [Knowledge: docs/sub/b.md]" in summary.context_markdown
-    assert "### [Knowledge: c.md]" in summary.context_markdown
-    assert "A 内容" in summary.context_markdown and "C 内容" in summary.context_markdown
-    assert "D 内容" not in summary.context_markdown
+    assert "知识库挂载参考清单" in summary.context_markdown
+    assert "### [Knowledge:" not in summary.context_markdown
+    assert "`docs/a.md`" in summary.context_markdown
+    assert "`docs/sub/b.md`" in summary.context_markdown
+    assert "`c.md`" in summary.context_markdown
+    assert "`other/d.md`" not in summary.context_markdown
+    assert "原文件提取全文" not in summary.context_markdown
     assert summary.total_chars == len(summary.context_markdown)
+    assert [ref.path for ref in summary.references] == summary.files
+    for ref in summary.references:
+        assert 20 <= len(ref.description) <= 80
+        assert ref.title
 
     # 单个文件挂载（未带 .md 后缀也容忍）
     single = store.resolve_mounts(["c"])
@@ -634,9 +640,9 @@ def test_resolve_mounts_folder_file_dedup_and_missing(tmp_path: Path) -> None:
     assert store.resolve_mounts([]).file_count == 0
 
     # max_chars 截断
-    limited = store.resolve_mounts(["docs", "c.md"], max_chars=60)
-    assert limited.total_chars <= 60
-    assert limited.context_markdown.startswith("### [Knowledge: docs/a.md]")
+    limited = store.resolve_mounts(["docs", "c.md"], max_chars=500)
+    assert limited.total_chars <= 500
+    assert limited.total_chars == len(limited.context_markdown)
     assert limited.file_count >= 1
 
 
@@ -854,7 +860,11 @@ def test_knowledge_api_endpoints(tmp_path: Path) -> None:
         assert preview.status_code == 200, preview.text
         summary = preview.json()
         assert summary["file_count"] == 3
-        assert "### [Knowledge: ops/docs/server-manual.md]" in summary["context_markdown"]
+        assert "`ops/docs/server-manual.md`" in summary["context_markdown"]
+        assert "### [Knowledge:" not in summary["context_markdown"]
+        assert len(summary["references"]) == 3
+        for ref in summary["references"]:
+            assert 20 <= len(ref["description"]) <= 80
         assert summary["total_chars"] == len(summary["context_markdown"])
 
         tree_after = client.get("/api/knowledge/tree", headers=headers).json()
@@ -961,18 +971,47 @@ def test_project_api_with_knowledge_mounts(tmp_path: Path) -> None:
         assert patched.json()["project"]["knowledge_mounts"] == ["ops/servers/prod.md", "ops"]
 
         # 规划生成时把挂载知识注入 planner
-        captured: dict[str, str] = {}
+        captured: dict[str, Any] = {}
         original_plan = runtime.planner.generate_plan
 
-        async def _capture_plan(project_obj: Any, answers: dict[str, Any], *, knowledge_context: str = "") -> Any:
+        async def _capture_plan(
+            project_obj: Any,
+            answers: dict[str, Any],
+            *,
+            knowledge_context: str = "",
+            knowledge_store: Any = None,
+            knowledge_mounts: list[str] | None = None,
+        ) -> Any:
             captured["knowledge_context"] = knowledge_context
-            return await original_plan(project_obj, answers, knowledge_context=knowledge_context)
+            captured["knowledge_store"] = knowledge_store
+            captured["knowledge_mounts"] = knowledge_mounts
+            return await original_plan(
+                project_obj,
+                answers,
+                knowledge_context=knowledge_context,
+                knowledge_store=knowledge_store,
+                knowledge_mounts=knowledge_mounts,
+            )
 
         original_intake = runtime.planner.generate_intake_questions
 
-        async def _capture_intake(project_obj: Any, goal: str, *, knowledge_context: str = "") -> Any:
+        async def _capture_intake(
+            project_obj: Any,
+            goal: str,
+            *,
+            knowledge_context: str = "",
+            knowledge_store: Any = None,
+            knowledge_mounts: list[str] | None = None,
+        ) -> Any:
             captured["intake_knowledge_context"] = knowledge_context
-            return await original_intake(project_obj, goal, knowledge_context=knowledge_context)
+            captured["intake_mounts"] = knowledge_mounts
+            return await original_intake(
+                project_obj,
+                goal,
+                knowledge_context=knowledge_context,
+                knowledge_store=knowledge_store,
+                knowledge_mounts=knowledge_mounts,
+            )
 
         runtime.planner.generate_plan = _capture_plan
         runtime.planner.generate_intake_questions = _capture_intake
@@ -983,8 +1022,9 @@ def test_project_api_with_knowledge_mounts(tmp_path: Path) -> None:
             headers=headers,
         )
         assert intake.status_code == 200
-        assert "### [Knowledge: ops/servers/prod.md]" in captured["intake_knowledge_context"]
-        assert "10.0.0.8" in captured["intake_knowledge_context"]
+        assert "`ops/servers/prod.md`" in captured["intake_knowledge_context"]
+        assert "### [Knowledge:" not in captured["intake_knowledge_context"]
+        assert captured["intake_mounts"] == ["ops/servers/prod.md", "ops"]
 
         planned = client.post(
             f"/api/projects/{pid}/plan",
@@ -992,8 +1032,10 @@ def test_project_api_with_knowledge_mounts(tmp_path: Path) -> None:
             headers=headers,
         )
         assert planned.status_code == 200
-        assert "### [Knowledge: ops/servers/prod.md]" in captured["knowledge_context"]
-        assert "10.0.0.8" in captured["knowledge_context"]
+        assert "`ops/servers/prod.md`" in captured["knowledge_context"]
+        assert "### [Knowledge:" not in captured["knowledge_context"]
+        assert captured["knowledge_mounts"] == ["ops/servers/prod.md", "ops"]
+        assert captured["knowledge_store"] is runtime.knowledge_store
 
         # plan 更新接口也能更新 knowledge_mounts
         plan_payload = planned.json()["project"]["plan"]
@@ -1009,7 +1051,8 @@ def test_project_api_with_knowledge_mounts(tmp_path: Path) -> None:
         refreshed = runtime.project_store.get(pid)
         assert refreshed is not None
         ctx = runtime.resolve_knowledge_context(refreshed.knowledge_mounts)
-        assert "### [Knowledge: ops/servers/prod.md]" in ctx
+        assert "`ops/servers/prod.md`" in ctx
+        assert "### [Knowledge:" not in ctx
 
 
 # ---------------------------------------------------------------------------
@@ -1161,17 +1204,19 @@ def test_knowledge_ai_analysis_edit_move_and_mounts(tmp_path: Path) -> None:
         assert ready["ai_status"] == "ready"
         assert "## AI 调用与检索指引" in ready["ai_analysis"]
 
-        # resolve_mounts 同时包含 AI 分析与原始 Markdown
+        # resolve_mounts 输出轻量 Reference Manifest（路径 / 标题 / 描述 / AI 分析链接），不展开原文
         summary = runtime.knowledge_store.resolve_mounts([path])
         assert summary.file_count == 1
         ctx = summary.context_markdown
-        assert "### [Knowledge: ops/runbook.md]" in ctx
-        assert "#### AI 提炼要点与分析 (linked: .ai/ops/runbook.md)" in ctx
-        assert ready["ai_analysis"].strip() in ctx
-        assert "#### 原文件提取全文" in ctx
-        assert "10.0.0.8" in ctx
-        assert "禁止直接修改生产数据库" in ctx
-        assert ctx.index("AI 提炼要点与分析") < ctx.index("原文件提取全文")
+        assert "`ops/runbook.md`" in ctx
+        assert "### [Knowledge: ops/runbook.md]" not in ctx
+        assert "原文件提取全文" not in ctx
+        assert len(summary.references) == 1
+        ref = summary.references[0]
+        assert ref.has_ai_analysis is True
+        assert ref.ai_path == ".ai/ops/runbook.md"
+        assert 20 <= len(ref.description) <= 80
+        assert ready["ai_analysis"].strip() not in ctx
 
         # POST /api/knowledge/notes/move 同时移动 .md 与 .ai sidecar
         moved = client.post(
@@ -1290,3 +1335,287 @@ def test_knowledge_api_exposes_ai_engine(tmp_path: Path) -> None:
         meta, _body = split_frontmatter(sidecar)
         assert meta["ai_engine"] == "deterministic"
 
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Reference Manifest + On-Demand Reading Tools
+# ---------------------------------------------------------------------------
+
+
+def test_short_description_parsing_and_fallback() -> None:
+    from inno_scout.knowledge.extractor import extract_short_description
+
+    analysis = (
+        "## 文件描述\n\n"
+        "本文档记录订单服务生产服务器清单与重启流程，Agent 排查 10.0.0.8 故障时应优先读取。\n\n"
+        "## 核心要点摘要\n\n- order-api 在 10.0.0.8\n"
+    )
+    desc = extract_short_description(analysis)
+    assert 20 <= len(desc) <= 80
+    assert "订单服务生产服务器清单" in desc
+    assert "核心要点摘要" not in desc
+
+    # 缺失章节 -> 从原文 + 标题确定性派生，且不超过 80 字
+    long_text = "生产服务器 10.0.0.8 运行 order-api 服务，重启前必须确认没有进行中的订单任务。" * 3
+    fallback = extract_short_description(
+        "## 核心要点摘要\n\n- 无描述", fallback_text=long_text, title="生产服务器清单"
+    )
+    assert 20 <= len(fallback) <= 80
+    assert fallback.startswith("生产服务器清单")
+    assert fallback.endswith("…")
+
+    # 过短章节会被补足到 20 字以上
+    short = extract_short_description("## 文件描述\n\n运维手册\n\n## 核心要点摘要\n")
+    assert 20 <= len(short) <= 80
+
+    # 英文超长描述在词边界截断（不截断半个单词）
+    english_source = (
+        "This document describes the production order service runbook and restart procedures in detail."
+    )
+    english = extract_short_description(
+        f"## 文件描述\n\n{english_source}\n\n## 核心要点摘要\n"
+    )
+    assert 20 <= len(english) <= 80
+    assert english.endswith("…")
+    assert english[:-1].split(" ")[-1] in english_source.split()
+
+    # 确定性 AI 分析包含 ## 文件描述
+    from inno_scout.knowledge.extractor import deterministic_ai_analysis
+
+    det = deterministic_ai_analysis(
+        "生产服务器 10.0.0.8 运行 order-api。\n红线：禁止直接修改生产数据库。",
+        filename="runbook.txt",
+        title="运维手册",
+    )
+    assert det.startswith("## 文件描述")
+    assert det.index("## 文件描述") < det.index("## 核心要点摘要")
+    assert 20 <= len(extract_short_description(det)) <= 80
+
+
+def test_resolve_mounts_manifest_is_lightweight(tmp_path: Path) -> None:
+    store = KnowledgeStore(tmp_path / "vault")
+    long_body = "## 原始正文\n\n" + "这是不应被整段注入到上下文中的长正文内容。" * 40
+    store.save_note(
+        "ops/prod.md",
+        "---\n"
+        "title: 生产服务器\n"
+        "summary: 订单服务生产主机清单与部署信息，排查服务异常时优先读取。\n"
+        "---\n\n"
+        f"{long_body}",
+    )
+    store.save_ai_analysis(
+        "ops/prod.md",
+        "## 文件描述\n\n订单服务生产主机清单与部署信息说明，Agent 排查服务异常时优先读取。\n\n"
+        "## 核心要点摘要\n\n- " + "AI 提炼内容" * 50,
+    )
+
+    summary = store.resolve_mounts(["ops"])
+    ctx = summary.context_markdown
+    assert summary.file_count == 1
+    assert summary.files == ["ops/prod.md"]
+    assert "`ops/prod.md`" in ctx
+    assert "原文件提取全文" not in ctx
+    assert "AI 提炼内容" not in ctx
+    assert "这是不应被整段注入到上下文中的长正文内容" not in ctx
+    assert len(ctx) < 1000
+    ref = summary.references[0]
+    assert ref.path == "ops/prod.md"
+    assert ref.title == "生产服务器"
+    assert 20 <= len(ref.description) <= 80
+    assert ref.has_ai_analysis is True
+    assert ref.ai_path == ".ai/ops/prod.md"
+    assert ref.size_bytes > 0
+
+
+def test_save_ai_analysis_syncs_short_description_to_summary(tmp_path: Path) -> None:
+    store = KnowledgeStore(tmp_path / "vault")
+    body = "# 生产服务器清单\n\n" + "订单服务部署在 10.0.0.8，重启前先确认无进行中订单。" * 10
+    store.save_note(
+        "ops/prod.md",
+        f"---\ntitle: 生产服务器清单\ntags: [ops]\n---\n\n{body}",
+    )
+
+    analysis = (
+        "## 文件描述\n\n"
+        "记录订单服务生产主机清单与重启流程，Agent 排查 10.0.0.8 故障时应先读取本文档。\n\n"
+        "## 核心要点摘要\n\n- order-api 运行在 10.0.0.8\n"
+    )
+    note = store.save_ai_analysis("ops/prod.md", analysis, ai_engine="codex")
+    assert 20 <= len(note.summary) <= 80
+    assert "订单服务生产主机清单与重启流程" in note.summary
+    assert note.body.strip() == body.strip()  # 主笔记正文保持不变
+    assert "order-api 运行在 10.0.0.8" in note.ai_analysis
+
+    meta, persisted_body = split_frontmatter(
+        (store.root_dir / "ops/prod.md").read_text(encoding="utf-8")
+    )
+    assert meta["summary"] == note.summary
+    assert meta["tags"] == ["ops"]
+    assert persisted_body.strip() == body.strip()
+
+    # 分析缺少 ## 文件描述 时，从主笔记正文确定性派生并同步
+    store.save_ai_analysis("ops/prod.md", "## 核心要点摘要\n\n- 无描述章节")
+    fallback_note = store.get_note("ops/prod.md")
+    assert 20 <= len(fallback_note.summary) <= 80
+    assert "生产服务器清单" in fallback_note.summary
+
+
+def test_read_mounted_file_parts_and_scope_isolation(tmp_path: Path) -> None:
+    store = KnowledgeStore(tmp_path / "vault")
+    store.save_note(
+        "ops/prod.md",
+        "---\ntitle: 生产服务器\n---\n\n## 原文\n\norder-api 运行在 10.0.0.8。",
+    )
+    store.save_note(
+        "secret/other.md",
+        "---\ntitle: 未挂载\n---\n\n机密内容 secret-token",
+    )
+    store.save_ai_analysis(
+        "ops/prod.md",
+        "## 文件描述\n\n记录订单服务生产主机信息，Agent 排查 10.0.0.8 故障时应优先读取。\n\n"
+        "## 核心要点摘要\n\n- AI 提炼：order-api 在 10.0.0.8",
+    )
+
+    analysis = store.read_mounted_file(["ops"], "ops/prod.md", part="analysis")
+    assert "AI 提炼：order-api" in analysis["content"]
+    assert analysis["has_ai_analysis"] is True
+    assert analysis["ai_path"] == ".ai/ops/prod.md"
+    assert analysis["description"] == store.get_note("ops/prod.md").summary
+    assert 20 <= len(analysis["description"]) <= 80
+
+    original = store.read_mounted_file(["ops"], "ops/prod.md", part="original")
+    assert "order-api 运行在 10.0.0.8" in original["content"]
+    assert "AI 提炼" not in original["content"]
+
+    both = store.read_mounted_file(["ops"], "ops/prod.md", part="both")
+    assert "## AI 分析" in both["content"]
+    assert "## 原文件提取全文" in both["content"]
+    assert "AI 提炼：order-api" in both["content"]
+    assert "order-api 运行在 10.0.0.8" in both["content"]
+
+    # 严格作用域隔离：未挂载 / 越界文件一律拒绝
+    with pytest.raises(ValueError, match="未挂载"):
+        store.read_mounted_file(["ops"], "secret/other.md")
+    with pytest.raises(ValueError):
+        store.read_mounted_file(["ops"], "../secret.md")
+    with pytest.raises(ValueError):
+        store.read_mounted_file(["ops"], "ops/prod.md", part="invalid")
+    with pytest.raises(ValueError, match="未挂载"):
+        store.read_mounted_file(["missing"], "ops/prod.md")
+
+    # max_chars 截断
+    short = store.read_mounted_file(["ops"], "ops/prod.md", part="both", max_chars=30)
+    assert short["truncated"] is True
+    assert len(short["content"]) == 30
+
+
+def test_search_mounted_files(tmp_path: Path) -> None:
+    store = KnowledgeStore(tmp_path / "vault")
+    store.save_note(
+        "ops/prod.md",
+        "---\ntitle: 生产服务器\n"
+        "summary: 订单服务生产主机清单与端口配置，排查服务异常时阅读。\n---\n\n"
+        "order-api 部署在 10.0.0.8，端口 8080。",
+    )
+    store.save_note(
+        "ops/runbook.md",
+        "---\ntitle: 运维手册\n"
+        "summary: 记录常见故障处理步骤与回滚命令，值班人员参考使用。\n---\n\n"
+        "重启命令：systemctl restart order-api。",
+    )
+    store.save_note(
+        "other/secret.md",
+        "---\ntitle: 其他\n"
+        "summary: 未挂载的机密文档，不应出现在检索结果中。\n---\n\n"
+        "order-api 机密密钥 secret-key",
+    )
+    store.save_ai_analysis(
+        "ops/prod.md",
+        "## 文件描述\n\n订单服务生产主机清单与端口配置说明，Agent 排查 10.0.0.8 故障时读取。\n\n"
+        "## 核心要点摘要\n\n- 关键端口：8080\n- 主机关联：ORDER-API",
+    )
+
+    results = store.search_mounted_files(["ops"], "order-api")
+    paths = [r["path"] for r in results]
+    assert "ops/prod.md" in paths and "ops/runbook.md" in paths
+    assert "other/secret.md" not in paths
+    for item in results:
+        assert item["snippet"]
+        assert 20 <= len(item["description"]) <= 80
+        assert item["matched_in"] in {"analysis", "original", "both"}
+
+    # 仅命中 .ai 分析的独有关键词
+    ai_only = store.search_mounted_files(["ops"], "关键端口")
+    assert ai_only and ai_only[0]["path"] == "ops/prod.md"
+    assert ai_only[0]["matched_in"] == "analysis"
+    assert "8080" in ai_only[0]["snippet"]
+
+    # 大小写不敏感 + limit + 空查询
+    limited = store.search_mounted_files(["ops"], "ORDER-API", limit=1)
+    assert len(limited) == 1
+    assert store.search_mounted_files(["ops"], "   ") == []
+    assert store.search_mounted_files([], "order-api") == []
+
+
+def test_materialize_mounted_workspace(tmp_path: Path) -> None:
+    store = KnowledgeStore(tmp_path / "vault")
+    store.save_note(
+        "ops/prod.md",
+        "---\ntitle: 生产服务器\n---\n\norder-api 部署在 10.0.0.8",
+    )
+    store.save_note(
+        "ops/runbook.md",
+        "---\ntitle: 运维手册\n---\n\n重启命令：systemctl restart order-api",
+    )
+    store.save_note("other/not-mounted.md", "未挂载内容")
+    store.save_ai_analysis(
+        "ops/prod.md",
+        "## 文件描述\n\n记录订单服务生产主机与部署地址，Agent 排查 10.0.0.8 故障时读取。\n\n"
+        "## 核心要点摘要\n\n- order-api 在 10.0.0.8",
+    )
+
+    dest = tmp_path / "workspace" / "knowledge"
+    out = store.materialize_mounted_workspace(["ops"], dest)
+    assert out == dest
+
+    index = (dest / "INDEX.md").read_text(encoding="utf-8")
+    assert "ops/prod.md" in index and "ops/runbook.md" in index
+    assert "other/not-mounted.md" not in index
+    assert "files/<path>" in index and "ai/<path>" in index
+
+    prod_file = dest / "files/ops/prod.md"
+    assert prod_file.is_file()
+    assert "order-api 部署在 10.0.0.8" in prod_file.read_text(encoding="utf-8")
+    assert (dest / "files/ops/runbook.md").is_file()
+
+    prod_ai = dest / "ai/ops/prod.md"
+    assert prod_ai.is_file()
+    assert "order-api 在 10.0.0.8" in prod_ai.read_text(encoding="utf-8")
+    assert not (dest / "ai/ops/runbook.md").exists()
+    assert not (dest / "files/other/not-mounted.md").exists()
+
+
+def test_openai_analyzer_and_planner_register_knowledge_tools(tmp_path: Path) -> None:
+    from inno_scout.analyzer.llm import OpenAIAnalyzer
+    from inno_scout.projects.planner import ProjectPlanner
+
+    expected = {
+        "list_mounted_knowledge",
+        "search_mounted_knowledge",
+        "read_knowledge_file",
+    }
+    analyzer = OpenAIAnalyzer(
+        api_key="sk-test",
+        base_url="http://localhost:9/v1",
+        model="test-model",
+    )
+    assert expected <= set(analyzer._agent._function_toolset.tools)
+
+    planner = ProjectPlanner(
+        AppSettings(llm_api_key="sk-test", state_db_path=tmp_path / "state.db"),
+        knowledge_store=KnowledgeStore(tmp_path / "vault"),
+    )
+    intake_agent, plan_agent = planner._get_agents()
+    assert intake_agent is not None and plan_agent is not None
+    for agent in (intake_agent, plan_agent):
+        assert expected <= set(agent._function_toolset.tools)
