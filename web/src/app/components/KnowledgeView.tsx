@@ -868,23 +868,28 @@ function ExtractModal({ folders, initialFolder, onClose, onNoteUploaded }: Extra
   const renderSelection = () => {
     if (activeItems.length === 0) return null;
     return (
-      <div className="mt-2 max-h-52 space-y-1.5 overflow-y-auto rounded-md border border-slate-200 bg-white p-2">
+      <div className="mt-2 max-h-52 w-full min-w-0 space-y-1.5 overflow-x-hidden overflow-y-auto rounded-md border border-slate-200 bg-white p-2">
         {validItems.length > 0 && (
-          <div>
+          <div className="min-w-0">
             <div className="mb-1 flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
-              <Check className="h-3 w-3" />
+              <Check className="h-3 w-3 shrink-0" />
               {isZh
                 ? `可转换文件（${validItems.length} 个）`
                 : `Convertible files (${validItems.length})`}
             </div>
-            <ul className="space-y-0.5">
+            <ul className="min-w-0 space-y-0.5">
               {validItems.map((item) => (
                 <li
                   key={item.relativePath}
-                  className="flex items-center gap-1.5 rounded px-1 py-0.5 text-[11px] text-slate-700"
+                  className="flex min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-[11px] text-slate-700"
                 >
                   <FileText className="h-3 w-3 shrink-0 text-slate-400" />
-                  <span className="min-w-0 flex-1 truncate font-mono">{item.relativePath}</span>
+                  <span
+                    className="block min-w-0 flex-1 truncate font-mono"
+                    title={item.relativePath}
+                  >
+                    {item.relativePath}
+                  </span>
                   <span className="shrink-0 text-[10px] text-slate-400">
                     {formatBytes(item.file.size)}
                   </span>
@@ -894,21 +899,24 @@ function ExtractModal({ folders, initialFolder, onClose, onNoteUploaded }: Extra
           </div>
         )}
         {invalidItems.length > 0 && (
-          <div>
+          <div className="min-w-0">
             <div className="mb-1 flex items-center gap-1 text-[11px] font-semibold text-rose-700">
-              <X className="h-3 w-3" />
+              <X className="h-3 w-3 shrink-0" />
               {isZh
                 ? `不支持格式已拦截（${invalidItems.length} 个，原因：无法转为 Markdown）`
                 : `Unsupported files blocked (${invalidItems.length}, reason: cannot convert to Markdown)`}
             </div>
-            <ul className="space-y-0.5">
+            <ul className="min-w-0 space-y-0.5">
               {invalidItems.map((item) => (
                 <li
                   key={item.relativePath}
-                  className="flex items-center gap-1.5 rounded bg-rose-50/60 px-1 py-0.5 text-[11px] text-rose-600"
+                  className="flex min-w-0 items-center gap-1.5 rounded bg-rose-50/60 px-1 py-0.5 text-[11px] text-rose-600"
                 >
                   <X className="h-3 w-3 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate font-mono line-through">
+                  <span
+                    className="block min-w-0 flex-1 truncate font-mono line-through"
+                    title={item.relativePath}
+                  >
                     {item.relativePath}
                   </span>
                   <span className="shrink-0 text-[10px]">{fileExtension(item.file.name) || "no ext"}</span>
@@ -928,7 +936,7 @@ function ExtractModal({ folders, initialFolder, onClose, onNoteUploaded }: Extra
         if (!open && !busy) onClose();
       }}
     >
-      <DialogContent className="max-h-[90vh] max-w-xl gap-3 overflow-y-auto p-5">
+      <DialogContent className="max-h-[90vh] w-[calc(100vw-2rem)] max-w-xl gap-3 overflow-x-hidden overflow-y-auto p-5">
         <DialogHeader>
           <div className="flex items-center gap-2">
             <div className="grid h-7 w-7 place-items-center rounded-lg bg-blue-50 text-blue-600">
@@ -954,6 +962,7 @@ function ExtractModal({ folders, initialFolder, onClose, onNoteUploaded }: Extra
             setTab(v as "files" | "folder" | "text");
             setError(null);
           }}
+          className="min-w-0 w-full"
         >
           <TabsList className="mb-3 h-8 p-0.5">
             <TabsTrigger value="files" className="h-7 px-3 text-xs" disabled={busy}>
@@ -967,7 +976,7 @@ function ExtractModal({ folders, initialFolder, onClose, onNoteUploaded }: Extra
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="files" className="mt-0">
+          <TabsContent value="files" className="mt-0 min-w-0">
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -1012,13 +1021,13 @@ function ExtractModal({ folders, initialFolder, onClose, onNoteUploaded }: Extra
                     })),
                   )
                 }
-                className="mt-2 h-8 cursor-pointer border-0 bg-transparent p-0 text-[11px] text-slate-500 shadow-none file:mr-2 file:rounded-md file:border-0 file:bg-blue-50 file:px-2.5 file:py-1 file:text-[11px] file:font-medium file:text-blue-700 hover:file:bg-blue-100"
+                className="mt-2 h-8 w-full max-w-full cursor-pointer overflow-hidden text-ellipsis border-0 bg-transparent p-0 text-[11px] text-slate-500 shadow-none file:mr-2 file:rounded-md file:border-0 file:bg-blue-50 file:px-2.5 file:py-1 file:text-[11px] file:font-medium file:text-blue-700 hover:file:bg-blue-100"
               />
             </div>
             {renderSelection()}
           </TabsContent>
 
-          <TabsContent value="folder" className="mt-0">
+          <TabsContent value="folder" className="mt-0 min-w-0">
             <div className="rounded-lg border-2 border-dashed border-slate-200 bg-slate-50/60 px-4 py-5 text-center">
               <FolderOpen className="mx-auto mb-2 h-6 w-6 text-blue-500" />
               <div className="text-xs font-medium text-slate-700">
@@ -1046,7 +1055,7 @@ function ExtractModal({ folders, initialFolder, onClose, onNoteUploaded }: Extra
                     })),
                   );
                 }}
-                className="mt-2 block w-full cursor-pointer text-[11px] text-slate-500 file:mr-2 file:rounded-md file:border-0 file:bg-blue-50 file:px-2.5 file:py-1 file:text-[11px] file:font-medium file:text-blue-700 hover:file:bg-blue-100"
+                className="mt-2 block w-full max-w-full cursor-pointer overflow-hidden text-ellipsis text-[11px] text-slate-500 file:mr-2 file:rounded-md file:border-0 file:bg-blue-50 file:px-2.5 file:py-1 file:text-[11px] file:font-medium file:text-blue-700 hover:file:bg-blue-100"
               />
             </div>
             {renderSelection()}
@@ -1196,14 +1205,17 @@ function ExtractModal({ folders, initialFolder, onClose, onNoteUploaded }: Extra
         </div>
 
         {progress && (
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600">
-              <span>
+          <div className="min-w-0 space-y-1">
+            <div className="flex min-w-0 items-center justify-between gap-2 text-[11px] text-slate-600">
+              <span className="shrink-0">
                 {isZh
                   ? `已完成 ${progress.done} / ${progress.total}`
                   : `Completed ${progress.done} / ${progress.total}`}
               </span>
-              <span className="min-w-0 max-w-[60%] truncate font-mono text-[10px] text-slate-400">
+              <span
+                className="block min-w-0 flex-1 truncate text-right font-mono text-[10px] text-slate-400"
+                title={progress.current}
+              >
                 {progress.current}
               </span>
             </div>
@@ -1219,7 +1231,7 @@ function ExtractModal({ folders, initialFolder, onClose, onNoteUploaded }: Extra
         )}
 
         {error && (
-          <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700">
+          <div className="break-all rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700">
             {error}
           </div>
         )}
@@ -1314,7 +1326,7 @@ export function KnowledgeView({ initialTree }: KnowledgeViewProps = {}) {
   const [aiPanelNotePath, setAiPanelNotePath] = useState<string | null>(null);
   const [aiDraft, setAiDraft] = useState("");
   const [aiDraftOriginal, setAiDraftOriginal] = useState("");
-  const [aiPanelMode, setAiPanelMode] = useState<"edit" | "preview">("edit");
+  const [aiPanelMode, setAiPanelMode] = useState<"edit" | "preview">("preview");
   const [aiSaving, setAiSaving] = useState(false);
   const [aiTriggering, setAiTriggering] = useState(false);
 
