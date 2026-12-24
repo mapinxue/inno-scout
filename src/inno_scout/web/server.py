@@ -4,6 +4,8 @@ import asyncio
 import base64
 import binascii
 import hmac
+import json
+import mimetypes
 import re
 import time
 from contextlib import asynccontextmanager
@@ -15,7 +17,7 @@ from typing import Any, Literal
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from inno_scout.ai import (
@@ -57,8 +59,9 @@ from inno_scout.projects import (
     ProjectSandboxScheduler,
     ProjectStatus,
     ProjectStore,
-    StandbyInvokeRequest,
-    execute_standby_invocation,
+    SessionRecord,
+    SessionStore,
+    execute_session_turn,
 )
 from inno_scout.runner import PatrolRunner
 from inno_scout.runners import RunnerRecord, RunnerStore, RunnerTaskStatus
@@ -417,6 +420,7 @@ class ServerRuntime:
     state_store: StateStore
     auth_service: AuthService
     project_store: ProjectStore
+    session_store: SessionStore
     runner_store: RunnerStore
     plugin_store: PluginStore
     model_config_store: ModelConfigStore
@@ -715,6 +719,9 @@ def create_app(
         totp_issuer=app_settings.totp_issuer,
     )
     project_store = ProjectStore(app_settings.state_db_path)
+    session_store = SessionStore(
+        app_settings.state_db_path, data_root=app_settings.state_db_path.parent
+    )
     runner_store = RunnerStore(app_settings.state_db_path)
     plugin_store = PluginStore(
         app_settings.state_db_path,
@@ -759,6 +766,7 @@ def create_app(
         state_store=state_store,
         auth_service=auth_service,
         project_store=project_store,
+        session_store=session_store,
         runner_store=runner_store,
         plugin_store=plugin_store,
         model_config_store=model_config_store,
@@ -839,15 +847,26 @@ def create_app(
     async def verify_internal_token(request: Request, call_next):
         if internal_token and request.url.path != "/healthz":
             # 守候模式外部调用入口：允许 Bearer isk_ 密钥或已登录会话直达，
-            # 具体鉴权由 POST /api/projects/{id}/invoke 端点负责。
+            # 具体鉴权由对应 /api/projects/{id}/invoke 与 /sessions 端点负责。
             is_standby_invoke = (
                 request.method == "POST"
                 and re.fullmatch(r"/api/projects/\d+/invoke", request.url.path) is not None
             )
+            is_standby_sessions = (
+                re.fullmatch(
+                    r"/api/projects/\d+/sessions"
+                    r"(?:/[^/]+(?:/(?:messages|artifacts/[^/]+))?)?",
+                    request.url.path,
+                )
+                is not None
+            )
             auth_header = request.headers.get("authorization", "").strip()
             has_standby_bearer = auth_header.lower().startswith("bearer isk_")
             has_session_header = bool(request.headers.get("x-session-token", "").strip())
-            if not (is_standby_invoke and (has_standby_bearer or has_session_header)):
+            if not (
+                (is_standby_invoke or is_standby_sessions)
+                and (has_standby_bearer or has_session_header)
+            ):
                 provided = request.headers.get("x-internal-token", "")
                 if not provided or not hmac.compare_digest(provided, internal_token):
                     return JSONResponse(
@@ -1164,13 +1183,8 @@ def create_app(
             "invoke_path": f"/api/projects/{project_id}/invoke",
         }
 
-    @app.post("/api/projects/{project_id}/invoke")
-    async def api_project_invoke(
-        project_id: int,
-        request: Request,
-        req: StandbyInvokeRequest | None = None,
-    ) -> dict[str, Any]:
-        """守候模式外部调用入口：支持 Bearer isk_ 密钥或已登录控制台会话（UI 测试调用）。"""
+    def _authorize_standby(request: Request, project_id: int) -> ProjectRecord:
+        """守候模式端点鉴权：Bearer isk_ 密钥或已登录控制台会话二选一。"""
         project = runtime.project_store.get(project_id)
         if project is None:
             raise HTTPException(status_code=404, detail="项目不存在")
@@ -1178,45 +1192,294 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="该项目当前处于巡查模式，请先切换为守候模式"
             )
-
-        authorized = False
         auth_header = request.headers.get("authorization", "").strip()
         if auth_header:
             scheme, _, token = auth_header.partition(" ")
-            if scheme.lower() == "bearer" and token.strip():
-                if runtime.project_store.verify_standby_key(project_id, token.strip()) is not None:
-                    authorized = True
-            if not authorized:
-                raise HTTPException(status_code=401, detail="守候调用密钥无效或已轮换")
+            if (
+                scheme.lower() == "bearer"
+                and token.strip()
+                and runtime.project_store.verify_standby_key(project_id, token.strip()) is not None
+            ):
+                return project
+            raise HTTPException(status_code=401, detail="守候调用密钥无效或已轮换")
+        session_token = request.headers.get("x-session-token", "")
+        if runtime.auth_service.get_user_by_session(session_token) is not None:
+            return project
+        raise HTTPException(status_code=401, detail="缺少有效的守候调用密钥")
+
+    async def _parse_session_request(request: Request) -> dict[str, Any]:
+        """解析守候会话请求：支持 application/json 与 multipart/form-data。"""
+        content_type = request.headers.get("content-type", "")
+        input_text = ""
+        payload: dict[str, Any] = {}
+        context = ""
+        files: list[tuple[str, bytes, str]] = []
+        async_mode = False
+        callback_url = ""
+
+        def _parse_payload_raw(raw: Any) -> dict[str, Any]:
+            if raw is None or raw == "":
+                return {}
+            if isinstance(raw, dict):
+                return raw
+            try:
+                parsed = json.loads(str(raw))
+            except (ValueError, TypeError):
+                return {"payload": str(raw)}
+            return parsed if isinstance(parsed, dict) else {"payload": parsed}
+
+        if content_type.lower().startswith("multipart/form-data"):
+            form = await request.form()
+            input_text = str(form.get("input") or "")
+            payload = _parse_payload_raw(form.get("payload"))
+            context = str(form.get("context") or "")
+            async_mode = str(form.get("async_mode") or "").strip().lower() in {
+                "true",
+                "1",
+                "yes",
+            }
+            callback_url = str(form.get("callback_url") or "").strip()
+            for key in ("files", "file"):
+                for item in form.getlist(key):
+                    if isinstance(item, str):
+                        continue
+                    raw_name = str(getattr(item, "filename", "") or "")
+                    if not raw_name:
+                        continue
+                    raw_bytes = await item.read()
+                    item_type = str(getattr(item, "content_type", "") or "")
+                    files.append((raw_name, raw_bytes, item_type))
         else:
-            session_token = request.headers.get("x-session-token", "")
-            if runtime.auth_service.get_user_by_session(session_token) is not None:
-                authorized = True
-            if not authorized:
-                raise HTTPException(status_code=401, detail="缺少有效的守候调用密钥")
-        if not authorized:  # pragma: no cover - 防御性兜底
-            raise HTTPException(status_code=401, detail="缺少有效的守候调用密钥")
+            try:
+                body = await request.json()
+            except Exception:  # noqa: BLE001 - 空请求体 / 非 JSON 视为空输入
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            input_text = str(body.get("input") or "")
+            payload = _parse_payload_raw(body.get("payload"))
+            context = str(body.get("context") or "")
+            async_mode = bool(body.get("async_mode", False))
+            callback_url = str(body.get("callback_url") or "").strip()
+            for item in body.get("files") or []:
+                if not isinstance(item, dict):
+                    continue
+                filename = str(item.get("filename") or "")
+                if not filename:
+                    continue
+                raw_bytes = _decode_base64_content(str(item.get("content_base64") or ""))
+                files.append((filename, raw_bytes, str(item.get("content_type") or "")))
 
-        body = req or StandbyInvokeRequest()
-
-        async def _standby_job(slot: str) -> dict[str, Any]:
-            return await execute_standby_invocation(
-                runtime.settings,
-                project,
-                body,
-                knowledge_store=runtime.knowledge_store,
-                plugin_store=runtime.plugin_store,
-                mock_ai=runtime.mock_ai,
+        parts: list[str] = []
+        if input_text.strip():
+            parts.append(input_text.strip())
+        if payload:
+            parts.append(
+                "PAYLOAD (JSON):\n" + json.dumps(payload, ensure_ascii=False, indent=2)
             )
+        if context.strip():
+            parts.append("CONTEXT:\n" + context.strip())
+        return {
+            "input_text": "\n\n".join(parts),
+            "files": files,
+            "async_mode": async_mode,
+            "callback_url": callback_url,
+        }
 
+    def _session_turn_payload(project_id: int, completed: SessionRecord) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "project_id": project_id,
+            "session_id": completed.session_id,
+            "status": completed.status,
+            "engine_used": completed.engine_used,
+            "summary": completed.summary,
+            "output": completed.output_text,
+            "text": completed.output_text,
+            "artifacts": [a.model_dump(mode="json") for a in completed.artifacts],
+            "mounted_knowledge": completed.mounted_knowledge,
+            "mounted_plugins": completed.mounted_plugins,
+            "duration_ms": completed.duration_ms,
+            "session": completed.model_dump(mode="json"),
+        }
+
+    async def _fire_callback(callback_url: str, payload: dict[str, Any]) -> None:
+        if not callback_url:
+            return
         try:
-            future = runtime.sandbox_scheduler.enqueue(project.id, _standby_job)
-            result = await future
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(callback_url, json=payload)
+        except Exception:  # noqa: BLE001 - 回调失败不影响主流程
+            pass
+
+    def _session_job(
+        project: ProjectRecord,
+        session: SessionRecord,
+        callback_url: str,
+    ) -> Any:
+        async def _job(slot: str) -> SessionRecord:
+            try:
+                completed = await execute_session_turn(
+                    runtime.settings,
+                    project,
+                    session,
+                    runtime.session_store,
+                    knowledge_store=runtime.knowledge_store,
+                    plugin_store=runtime.plugin_store,
+                    mock_ai=runtime.mock_ai,
+                )
+            except Exception as exc:  # noqa: BLE001
+                runtime.project_store.record_standby_invocation(
+                    project.id, error=str(exc)[:1000]
+                )
+                await _fire_callback(
+                    callback_url,
+                    {
+                        "ok": False,
+                        "project_id": project.id,
+                        "session_id": session.session_id,
+                        "status": "failed",
+                        "error": str(exc)[:500],
+                    },
+                )
+                raise
+            runtime.project_store.record_standby_invocation(project.id)
+            await _fire_callback(callback_url, _session_turn_payload(project.id, completed))
+            return completed
+
+        return _job
+
+    async def _run_session_turn_endpoint(
+        project: ProjectRecord,
+        session: SessionRecord,
+        *,
+        async_mode: bool,
+        callback_url: str,
+        accepted_status: int = 200,
+    ) -> Any:
+        job = _session_job(project, session, callback_url)
+        if async_mode:
+            future = runtime.sandbox_scheduler.enqueue(project.id, job)
+
+            def _consume(fut: Any) -> None:
+                if not fut.cancelled():
+                    try:
+                        fut.exception()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            future.add_done_callback(_consume)
+            return JSONResponse(
+                status_code=accepted_status,
+                content={
+                    "ok": True,
+                    "project_id": project.id,
+                    "session_id": session.session_id,
+                    "status": "queued",
+                    "poll_url": (
+                        f"/api/projects/{project.id}/sessions/{session.session_id}"
+                    ),
+                    "session": session.model_dump(mode="json"),
+                },
+            )
+        try:
+            future = runtime.sandbox_scheduler.enqueue(project.id, job)
+            completed = await future
         except Exception as exc:  # noqa: BLE001
-            runtime.project_store.record_standby_invocation(project_id, error=str(exc)[:1000])
-            raise HTTPException(status_code=500, detail=f"守候调用失败: {str(exc)[:500]}") from exc
-        runtime.project_store.record_standby_invocation(project_id)
-        return result
+            raise HTTPException(
+                status_code=500, detail=f"守候调用失败: {str(exc)[:500]}"
+            ) from exc
+        return _session_turn_payload(project.id, completed)
+
+    @app.post("/api/projects/{project_id}/invoke")
+    @app.post("/api/projects/{project_id}/sessions")
+    async def api_project_invoke(project_id: int, request: Request) -> Any:
+        """守候模式会话入口：支持 Bearer isk_ 密钥或已登录控制台会话（UI 测试调用）。"""
+        project = _authorize_standby(request, project_id)
+        parsed = await _parse_session_request(request)
+        try:
+            session = runtime.session_store.create_session(
+                project.id,
+                parsed["input_text"],
+                parsed["files"],
+                engine_used=project.runtime_engine,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await _run_session_turn_endpoint(
+            project,
+            session,
+            async_mode=parsed["async_mode"],
+            callback_url=parsed["callback_url"],
+            accepted_status=202,
+        )
+
+    @app.get("/api/projects/{project_id}/sessions")
+    async def api_list_project_sessions(
+        project_id: int,
+        request: Request,
+    ) -> dict[str, Any]:
+        _authorize_standby(request, project_id)
+        sessions = runtime.session_store.list_sessions(project_id)
+        return {"sessions": [s.model_dump(mode="json") for s in sessions]}
+
+    @app.get("/api/projects/{project_id}/sessions/{session_id}")
+    async def api_get_project_session(
+        project_id: int,
+        session_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        _authorize_standby(request, project_id)
+        session = runtime.session_store.get_session(project_id, session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        return {"session": session.model_dump(mode="json")}
+
+    @app.post("/api/projects/{project_id}/sessions/{session_id}/messages")
+    async def api_append_project_session_message(
+        project_id: int,
+        session_id: str,
+        request: Request,
+    ) -> Any:
+        project = _authorize_standby(request, project_id)
+        existing = runtime.session_store.get_session(project_id, session_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        parsed = await _parse_session_request(request)
+        try:
+            session = runtime.session_store.append_user_turn(
+                session_id,
+                parsed["input_text"],
+                parsed["files"],
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await _run_session_turn_endpoint(
+            project,
+            session,
+            async_mode=parsed["async_mode"],
+            callback_url=parsed["callback_url"],
+            accepted_status=202,
+        )
+
+    @app.get("/api/projects/{project_id}/sessions/{session_id}/artifacts/{filename}")
+    async def api_get_project_session_artifact(
+        project_id: int,
+        session_id: str,
+        filename: str,
+        request: Request,
+    ) -> FileResponse:
+        _authorize_standby(request, project_id)
+        try:
+            path = runtime.session_store.resolve_artifact_path(
+                project_id, session_id, filename
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="附件不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return FileResponse(path, media_type=media_type, filename=path.name)
 
     @app.get("/api/projects/{project_id}")
     async def api_get_project(

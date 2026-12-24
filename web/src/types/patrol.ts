@@ -309,6 +309,62 @@ export interface ModelConfigPublic {
   updated_at: string;
 }
 
+export type SessionStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | (string & {});
+
+/** 会话输入/产物附件元信息 */
+export interface SessionFileInfo {
+  filename: string;
+  content_type?: string;
+  size?: number;
+  /** 产物下载地址（若后端未提供则由前端按 /sessions/{id}/artifacts/{filename} 拼装） */
+  download_url?: string;
+  /** 后端沙箱内的相对路径/标识（可选） */
+  path?: string;
+}
+
+/** 会话中的单轮消息（用户输入或 Agent 输出） */
+export interface SessionMessage {
+  role: "user" | "assistant" | "system" | (string & {});
+  content: string;
+  files?: SessionFileInfo[];
+  engine_used?: string;
+  duration_ms?: number;
+  created_at?: string;
+}
+
+/** 守候模式一次会话（Session I/O）记录 */
+export interface ProjectSessionRecord {
+  session_id: string;
+  project_id?: number;
+  status: SessionStatus;
+  /** 首轮输入文字 */
+  input?: string;
+  /** 首轮输入附件 */
+  input_files?: SessionFileInfo[];
+  /** Agent 文字输出（完整文本） */
+  output?: string;
+  /** Agent 文字输出（别名，取非空者） */
+  text?: string;
+  summary?: string;
+  /** 产物附件列表 */
+  artifacts?: SessionFileInfo[];
+  /** 同会话多轮消息 */
+  messages?: SessionMessage[];
+  engine_used?: string;
+  duration_ms?: number;
+  error?: string | null;
+  poll_url?: string;
+  created_at?: string;
+  updated_at?: string;
+  completed_at?: string | null;
+  [key: string]: unknown;
+}
+
 export type UserRole = "admin" | "member" | "viewer";
 
 export interface ManagedUser {

@@ -11,8 +11,13 @@ import {
   Clock,
   Copy,
   Cpu,
+  Download,
+  FileText,
+  History,
   KeyRound,
   Loader2,
+  MessageSquare,
+  Paperclip,
   Play,
   Puzzle,
   Radio,
@@ -20,7 +25,9 @@ import {
   Save,
   Send,
   Sparkles,
+  Terminal,
   Webhook,
+  X,
 } from "lucide-react";
 import { useI18n } from "@/i18n/I18nProvider";
 import { Badge } from "@/components/ui/badge";
@@ -43,6 +50,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { EngineSelector } from "./EngineSelector";
@@ -54,18 +63,496 @@ import type {
   NotificationConfig,
   ProjectPlan,
   ProjectRecord,
+  ProjectSessionRecord,
   RunnerRecord,
   RuntimeEngine,
+  SessionFileInfo,
+  SessionMessage,
 } from "@/types/patrol";
 
-interface StandbyInvokeResult {
-  ok: boolean;
-  project_id: number;
-  engine_used: string;
-  summary: string;
-  output: string;
-  duration_ms: number;
-  [key: string]: unknown;
+const SESSION_ACTIVE_STATUSES = new Set(["queued", "running", "pending", "in_progress"]);
+const SESSION_FAILED_STATUSES = new Set(["failed", "error", "cancelled", "timeout"]);
+
+function isSessionActive(status?: string): boolean {
+  return SESSION_ACTIVE_STATUSES.has((status || "").toLowerCase());
+}
+
+function isSessionFailed(status?: string): boolean {
+  return SESSION_FAILED_STATUSES.has((status || "").toLowerCase());
+}
+
+function statusBadgeVariant(
+  status?: string,
+): "success" | "destructive" | "warning" | "outline" {
+  const s = (status || "").toLowerCase();
+  if (s === "completed" || s === "succeeded" || s === "ok" || s === "success") return "success";
+  if (isSessionFailed(s)) return "destructive";
+  if (isSessionActive(s)) return "warning";
+  return "outline";
+}
+
+function formatBytes(size?: number | null): string {
+  if (size === undefined || size === null || Number.isNaN(Number(size))) return "";
+  const n = Number(size);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatSessionTime(value?: string | null): string {
+  if (!value) return "";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return value;
+  const pad = (x: number) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function sessionOutputText(session: ProjectSessionRecord | null): string {
+  if (!session) return "";
+  if (session.output) return session.output;
+  if (session.text) return session.text;
+  const msgs = session.messages || [];
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    if (msgs[i].role === "assistant" && msgs[i].content) return msgs[i].content;
+  }
+  return "";
+}
+
+/** 将 invoke / poll / messages 响应归一化为 ProjectSessionRecord */
+function normalizeSessionPayload(
+  data: Record<string, unknown>,
+  fallback?: Partial<ProjectSessionRecord>,
+): ProjectSessionRecord {
+  const nested = data.session as Record<string, unknown> | undefined;
+  const src: Record<string, unknown> =
+    nested && typeof nested === "object" ? { ...data, ...nested } : data;
+  const artifacts = Array.isArray(src.artifacts) ? (src.artifacts as SessionFileInfo[]) : undefined;
+  const inputFiles = Array.isArray(src.input_files)
+    ? (src.input_files as SessionFileInfo[])
+    : Array.isArray(src.files)
+      ? (src.files as SessionFileInfo[])
+      : undefined;
+  return {
+    ...(fallback || {}),
+    ...(src as Partial<ProjectSessionRecord>),
+    session_id: String(src.session_id ?? fallback?.session_id ?? ""),
+    status: String(src.status ?? fallback?.status ?? "completed"),
+    output: (src.output as string | undefined) ?? (src.text as string | undefined) ?? fallback?.output,
+    text: (src.text as string | undefined) ?? (src.output as string | undefined) ?? fallback?.text,
+    summary: (src.summary as string | undefined) ?? fallback?.summary,
+    artifacts: artifacts ?? fallback?.artifacts ?? [],
+    input_files: inputFiles ?? fallback?.input_files ?? [],
+    engine_used:
+      (nested?.engine_used as string | undefined) ??
+      (src.engine_used as string | undefined) ??
+      fallback?.engine_used,
+    duration_ms:
+      (nested?.duration_ms as number | undefined) ??
+      (typeof src.duration_ms === "number" ? (src.duration_ms as number) : fallback?.duration_ms),
+  };
+}
+
+function artifactDownloadUrl(
+  projectId: number,
+  sessionId: string,
+  artifact: SessionFileInfo,
+): string {
+  if (artifact.download_url) return artifact.download_url;
+  return `/api/projects/${projectId}/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifact.filename)}`;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+
+/** 多文件选择器：隐藏 input + 选择按钮 + 可删除的附件 chip */
+function FileAttachmentPicker({
+  id,
+  files,
+  onChange,
+  isZh,
+  disabled,
+  compact,
+}: {
+  id: string;
+  files: File[];
+  onChange: (files: File[]) => void;
+  isZh: boolean;
+  disabled?: boolean;
+  compact?: boolean;
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  return (
+    <div className={cn("space-y-1.5", compact && "space-y-1")}>
+      <input
+        ref={inputRef}
+        id={id}
+        type="file"
+        multiple
+        className="hidden"
+        disabled={disabled}
+        onChange={(e) => {
+          const picked = Array.from(e.target.files || []);
+          if (picked.length > 0) {
+            const existingKeys = new Set(files.map((f) => `${f.name}:${f.size}:${f.lastModified}`));
+            const merged = [
+              ...files,
+              ...picked.filter((f) => !existingKeys.has(`${f.name}:${f.size}:${f.lastModified}`)),
+            ];
+            onChange(merged);
+          }
+          // 允许重复选择同一个文件
+          e.target.value = "";
+        }}
+      />
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className={cn("h-7 px-2 text-[11px]", compact && "h-6 px-2")}
+          disabled={disabled}
+          onClick={() => inputRef.current?.click()}
+        >
+          <Paperclip className="h-3 w-3" />
+          {isZh ? "添加附件" : "Add files"}
+        </Button>
+        {files.length > 0 && (
+          <span className="text-[11px] text-muted-foreground">
+            {isZh ? `已选 ${files.length} 个文件` : `${files.length} file(s) selected`}
+          </span>
+        )}
+      </div>
+      {files.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {files.map((f, idx) => (
+            <span
+              key={`${f.name}-${f.size}-${f.lastModified}-${idx}`}
+              className="inline-flex max-w-[220px] items-center gap-1 rounded-full border border-border bg-white px-2 py-0.5 text-[11px] text-slate-700"
+              title={`${f.name}${f.size ? ` · ${formatBytes(f.size)}` : ""}`}
+            >
+              <FileText className="h-3 w-3 shrink-0 text-slate-400" />
+              <span className="min-w-0 flex-1 truncate">{f.name}</span>
+              {f.size > 0 && (
+                <span className="shrink-0 text-[10px] text-muted-foreground">
+                  {formatBytes(f.size)}
+                </span>
+              )}
+              <button
+                type="button"
+                aria-label={isZh ? "移除附件" : "Remove file"}
+                className="shrink-0 rounded-full p-0.5 text-slate-400 hover:bg-slate-100 hover:text-rose-600"
+                disabled={disabled}
+                onClick={() => onChange(files.filter((_, i) => i !== idx))}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 会话结果卡片：session 元信息 + Agent 文字输出 + 产物附件下载 + 同会话继续追问 */
+function SessionViewerCard({
+  projectId,
+  session,
+  isZh,
+  onSessionChange,
+  onRefreshList,
+}: {
+  projectId: number;
+  session: ProjectSessionRecord;
+  isZh: boolean;
+  onSessionChange: (session: ProjectSessionRecord) => void;
+  onRefreshList: () => void;
+}) {
+  const [followUpInput, setFollowUpInput] = useState("");
+  const [followUpFiles, setFollowUpFiles] = useState<File[]>([]);
+  const [sendingFollowUp, setSendingFollowUp] = useState(false);
+  const [followUpError, setFollowUpError] = useState<string | null>(null);
+
+  const sessionId = session.session_id;
+  const status = (session.status || "").toLowerCase();
+  const active = isSessionActive(status);
+  const failed = isSessionFailed(status);
+  const outputText = sessionOutputText(session);
+  const artifacts = session.artifacts || [];
+  const messages: SessionMessage[] = Array.isArray(session.messages) ? session.messages : [];
+
+  const handleSendFollowUp = async () => {
+    const text = followUpInput.trim();
+    if ((!text && followUpFiles.length === 0) || sendingFollowUp || !sessionId) return;
+    setSendingFollowUp(true);
+    setFollowUpError(null);
+    try {
+      const form = new FormData();
+      form.append("input", text);
+      for (const f of followUpFiles) form.append("files", f, f.name);
+      const res = await fetch(
+        `/api/projects/${projectId}/sessions/${encodeURIComponent(sessionId)}/messages`,
+        { method: "POST", body: form },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const next = normalizeSessionPayload(data as Record<string, unknown>, session);
+      onSessionChange(next);
+      setFollowUpInput("");
+      setFollowUpFiles([]);
+      onRefreshList();
+    } catch (err) {
+      setFollowUpError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSendingFollowUp(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3 rounded-md border border-emerald-200 bg-white p-3 text-xs shadow-sm">
+      {/* Session header */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge variant={statusBadgeVariant(status)} className="text-[10.5px] uppercase">
+          {active && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+          {status || "completed"}
+        </Badge>
+        <button
+          type="button"
+          title={isZh ? "复制 session_id" : "Copy session_id"}
+          onClick={() => {
+            if (sessionId) void navigator.clipboard?.writeText(sessionId).catch(() => undefined);
+          }}
+          className="inline-flex max-w-[240px] items-center gap-1 rounded border border-border bg-slate-50 px-1.5 py-0.5 font-mono text-[10.5px] text-slate-600 hover:bg-slate-100"
+        >
+          <span className="truncate">{sessionId || "-"}</span>
+          <Copy className="h-2.5 w-2.5 shrink-0" />
+        </button>
+        {session.engine_used && (
+          <Badge variant="outline" className="font-mono text-[10px]">
+            {session.engine_used}
+          </Badge>
+        )}
+        {typeof session.duration_ms === "number" && (
+          <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+            <Clock className="h-3 w-3" />
+            {session.duration_ms} ms
+          </span>
+        )}
+        {session.created_at && (
+          <span className="text-[11px] text-muted-foreground">
+            {formatSessionTime(session.created_at)}
+          </span>
+        )}
+      </div>
+
+      {active && (
+        <div className="flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11.5px] text-amber-700">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          {isZh
+            ? "Agent 正在异步执行，页面每 1.5 秒自动刷新会话状态..."
+            : "Agent is running asynchronously — polling session status every 1.5s..."}
+        </div>
+      )}
+
+      {failed && (
+        <div className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11.5px] text-rose-700">
+          {session.error || (isZh ? "会话执行失败" : "Session failed")}
+        </div>
+      )}
+
+      {session.summary && (
+        <div>
+          <div className="mb-1 text-[11px] font-semibold text-slate-700">
+            {isZh ? "摘要" : "Summary"}
+          </div>
+          <p className="leading-relaxed text-slate-600">{session.summary}</p>
+        </div>
+      )}
+
+      {/* Agent 文字输出 */}
+      <div>
+        <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+          <MessageSquare className="h-3 w-3 text-emerald-600" />
+          {isZh ? "Agent 文字输出" : "Agent Text Output"}
+        </div>
+        {outputText ? (
+          <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-slate-50 px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-slate-700">
+            {outputText}
+          </pre>
+        ) : (
+          <p className="rounded-md border border-dashed border-border px-3 py-2 text-[11px] text-muted-foreground">
+            {active
+              ? isZh
+                ? "等待 Agent 输出..."
+                : "Waiting for agent output..."
+              : isZh
+                ? "本次会话没有文字输出。"
+                : "No text output in this session."}
+          </p>
+        )}
+      </div>
+
+      {/* 输入附件（只读展示） */}
+      {(session.input_files?.length || 0) > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-semibold text-slate-700">
+            {isZh ? "输入附件" : "Input files"}:
+          </span>
+          {session.input_files!.map((f, idx) => (
+            <span
+              key={`${f.filename}-${idx}`}
+              className="inline-flex max-w-[200px] items-center gap-1 rounded-full border border-border bg-slate-50 px-2 py-0.5 text-[10.5px] text-slate-600"
+              title={f.filename}
+            >
+              <Paperclip className="h-2.5 w-2.5 shrink-0" />
+              <span className="truncate">{f.filename}</span>
+              {f.size ? (
+                <span className="shrink-0 text-muted-foreground">{formatBytes(f.size)}</span>
+              ) : null}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* 产物附件下载列表 */}
+      <div>
+        <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+          <Download className="h-3 w-3 text-emerald-600" />
+          {isZh
+            ? `产物附件（${artifacts.length}）`
+            : `Artifacts (${artifacts.length})`}
+        </div>
+        {artifacts.length > 0 ? (
+          <div className="space-y-1.5">
+            {artifacts.map((artifact, idx) => {
+              const href = artifactDownloadUrl(projectId, sessionId, artifact);
+              return (
+                <div
+                  key={`${artifact.filename}-${idx}`}
+                  className="flex items-center gap-2 rounded-md border border-border bg-slate-50 px-2.5 py-1.5"
+                >
+                  <FileText className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                  <span
+                    className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-slate-700"
+                    title={artifact.filename}
+                  >
+                    {artifact.filename}
+                  </span>
+                  {artifact.size !== undefined && artifact.size !== null && (
+                    <span className="shrink-0 text-[10.5px] text-muted-foreground">
+                      {formatBytes(artifact.size)}
+                    </span>
+                  )}
+                  <a
+                    href={href}
+                    download={artifact.filename}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-100"
+                  >
+                    <Download className="h-3 w-3" />
+                    {isZh ? "下载" : "Download"}
+                  </a>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="rounded-md border border-dashed border-border px-3 py-2 text-[11px] text-muted-foreground">
+            {isZh ? "本次会话没有产物附件。" : "No artifact attachments in this session."}
+          </p>
+        )}
+      </div>
+
+      {/* 多轮对话记录（若后端返回 messages） */}
+      {messages.length > 0 && (
+        <details className="rounded-md border border-border bg-slate-50 px-3 py-2">
+          <summary className="cursor-pointer text-[11px] font-semibold text-slate-700">
+            {isZh ? `对话记录（${messages.length} 条）` : `Conversation (${messages.length})`}
+          </summary>
+          <div className="mt-2 space-y-2">
+            {messages.map((m, idx) => (
+              <div key={idx} className="space-y-0.5">
+                <div className="text-[10.5px] font-semibold uppercase text-slate-500">
+                  {m.role}
+                  {typeof m.duration_ms === "number" ? ` · ${m.duration_ms} ms` : ""}
+                </div>
+                <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-700">
+                  {m.content}
+                </pre>
+                {(m.files?.length || 0) > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {m.files!.map((f, i) => (
+                      <span
+                        key={`${f.filename}-${i}`}
+                        className="inline-flex max-w-[180px] items-center gap-1 rounded-full border border-border bg-white px-1.5 py-0.5 text-[10px]"
+                      >
+                        <Paperclip className="h-2.5 w-2.5 shrink-0" />
+                        <span className="truncate">{f.filename}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
+      {/* 继续追问（同会话多轮） */}
+      {sessionId && (
+        <div className="space-y-1.5 border-t border-border pt-2.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+            <MessageSquare className="h-3 w-3 text-primary" />
+            {isZh
+              ? "继续追问（同会话多轮，POST .../sessions/{session_id}/messages）"
+              : "Follow-up in the same session (POST .../sessions/{session_id}/messages)"}
+          </div>
+          <Textarea
+            rows={2}
+            value={followUpInput}
+            disabled={sendingFollowUp}
+            onChange={(e) => setFollowUpInput(e.target.value)}
+            placeholder={
+              isZh
+                ? "基于上一条结果继续追问或追加要求，例如：把结论整理成表格并导出 Markdown"
+                : "Ask a follow-up based on the previous result, e.g. export the conclusion as Markdown"
+            }
+            className="min-h-[56px] text-xs"
+          />
+          <FileAttachmentPicker
+            id={`followup-files-${sessionId}`}
+            files={followUpFiles}
+            onChange={setFollowUpFiles}
+            isZh={isZh}
+            disabled={sendingFollowUp}
+            compact
+          />
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              type="button"
+              size="sm"
+              disabled={
+                sendingFollowUp || (!followUpInput.trim() && followUpFiles.length === 0)
+              }
+              onClick={() => void handleSendFollowUp()}
+            >
+              {sendingFollowUp ? <Loader2 className="animate-spin" /> : <Send />}
+              {sendingFollowUp
+                ? isZh
+                  ? "发送中..."
+                  : "Sending..."
+                : isZh
+                  ? "发送追问"
+                  : "Send Follow-up"}
+            </Button>
+          </div>
+          {followUpError && (
+            <div className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+              {followUpError}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface ProjectWizardProps {
@@ -113,9 +600,16 @@ export function ProjectWizard({
   const [rotatingKey, setRotatingKey] = useState(false);
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [invokeInput, setInvokeInput] = useState("");
+  const [invokeFiles, setInvokeFiles] = useState<File[]>([]);
+  const [invokeAsync, setInvokeAsync] = useState(false);
   const [invoking, setInvoking] = useState(false);
   const [invokeError, setInvokeError] = useState<string | null>(null);
-  const [invokeResult, setInvokeResult] = useState<StandbyInvokeResult | null>(null);
+  const [currentSession, setCurrentSession] = useState<ProjectSessionRecord | null>(null);
+  const [recentSessions, setRecentSessions] = useState<ProjectSessionRecord[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
+  const pollTokenRef = useRef(0);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(
     project.plan ? 3 : project.intake_questions.length > 0 ? 2 : 1,
@@ -285,26 +779,141 @@ export function ProjectWizard({
     }
   };
 
+  const refreshRecentSessions = async () => {
+    setLoadingSessions(true);
+    setSessionsError(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}/sessions`, { cache: "no-store" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const list = Array.isArray(data.sessions)
+        ? (data.sessions as ProjectSessionRecord[])
+        : [];
+      setRecentSessions(list);
+    } catch (err) {
+      setSessionsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingSessions(false);
+    }
+  };
+
+  const fetchSessionDetail = async (sessionId: string): Promise<ProjectSessionRecord> => {
+    const res = await fetch(
+      `/api/projects/${project.id}/sessions/${encodeURIComponent(sessionId)}`,
+      { cache: "no-store" },
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    return normalizeSessionPayload(data as Record<string, unknown>, { session_id: sessionId });
+  };
+
+  /** 轮询会话直到 completed / failed（每 1.5s），token 变化或组件切换项目时自动停止 */
+  const pollSessionUntilDone = async (sessionId: string, token: number) => {
+    const maxAttempts = 1200; // 约 30 分钟上限
+    for (let i = 0; i < maxAttempts; i += 1) {
+      if (pollTokenRef.current !== token) return;
+      await sleep(1500);
+      if (pollTokenRef.current !== token) return;
+      try {
+        const detail = await fetchSessionDetail(sessionId);
+        if (pollTokenRef.current !== token) return;
+        setCurrentSession(detail);
+        setRecentSessions((prev) => {
+          const idx = prev.findIndex((s) => s.session_id === sessionId);
+          if (idx === -1) return [detail, ...prev];
+          const next = [...prev];
+          next[idx] = detail;
+          return next;
+        });
+        if (!isSessionActive(detail.status)) {
+          void refreshRecentSessions();
+          return;
+        }
+      } catch {
+        // 单次轮询失败不中断，下个周期重试
+      }
+    }
+  };
+
   const handleTestInvoke = async () => {
-    if (!invokeInput.trim() || invoking) return;
+    if ((!invokeInput.trim() && invokeFiles.length === 0) || invoking) return;
+    const token = pollTokenRef.current + 1;
+    pollTokenRef.current = token;
     setInvoking(true);
     setInvokeError(null);
-    setInvokeResult(null);
+    setCurrentSession(null);
     try {
+      const form = new FormData();
+      form.append("input", invokeInput.trim());
+      for (const f of invokeFiles) form.append("files", f, f.name);
+      form.append("async_mode", invokeAsync ? "true" : "false");
       const res = await fetch(`/api/projects/${project.id}/invoke`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ input: invokeInput.trim() }),
+        body: form,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-      setInvokeResult(data as StandbyInvokeResult);
+      const session = normalizeSessionPayload(data as Record<string, unknown>, {
+        input: invokeInput.trim(),
+        input_files: invokeFiles.map((f) => ({ filename: f.name, size: f.size })),
+        status: res.status === 202 ? "queued" : "completed",
+      });
+      if (!session.session_id) {
+        throw new Error(isZh ? "响应缺少 session_id" : "Response is missing session_id");
+      }
+      setCurrentSession(session);
+      setInvokeInput("");
+      setInvokeFiles([]);
+      void refreshRecentSessions();
+      if (isSessionActive(session.status)) {
+        setInvoking(false);
+        void pollSessionUntilDone(session.session_id, token);
+        return;
+      }
     } catch (err) {
       setInvokeError(err instanceof Error ? err.message : String(err));
     } finally {
       setInvoking(false);
     }
   };
+
+  const handleOpenSession = async (sessionId: string) => {
+    if (loadingSessionId) return;
+    setLoadingSessionId(sessionId);
+    setInvokeError(null);
+    try {
+      const detail = await fetchSessionDetail(sessionId);
+      setCurrentSession(detail);
+      if (isSessionActive(detail.status)) {
+        const token = pollTokenRef.current + 1;
+        pollTokenRef.current = token;
+        void pollSessionUntilDone(detail.session_id, token);
+      }
+    } catch (err) {
+      setInvokeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingSessionId(null);
+    }
+  };
+
+  // 守候模式下加载最近会话列表；切换项目/模式时重置会话状态
+  useEffect(() => {
+    pollTokenRef.current += 1;
+    setCurrentSession(null);
+    setInvokeError(null);
+    setRecentSessions([]);
+    setSessionsError(null);
+    if (project.execution_mode !== "standby") return;
+    void refreshRecentSessions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id, project.execution_mode]);
+
+  // 组件卸载时停止轮询
+  useEffect(() => {
+    return () => {
+      pollTokenRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -490,14 +1099,46 @@ export function ProjectWizard({
     "flex items-center gap-2 rounded-md border px-3 py-2 text-xs";
 
   const isStandby = executionMode === "standby";
-  const invokeOrigin =
-    typeof window !== "undefined" ? window.location.origin : "";
-  const invokeUrl = `${invokeOrigin}/api/projects/${project.id}/invoke`;
-  const curlSnippet = [
-    `curl -X POST '${invokeUrl || `/api/projects/${project.id}/invoke`}' \\`,
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const apiBase = `${origin}/api/projects/${project.id}`;
+  const invokeUrl = `${apiBase}/invoke`;
+  const authKey =
+    standbyKey ||
+    (project.standby_api_key_prefix ? `${project.standby_api_key_prefix}...` : "<YOUR_STANDBY_KEY>");
+  // Tab 1: multipart 文字 + 文件
+  const curlMultipartSnippet = [
+    `curl -X POST '${invokeUrl}' \\`,
+    `  -H 'Authorization: Bearer ${authKey}' \\`,
+    `  -F 'input=请分析附件内容并给出结论与建议' \\`,
+    `  -F 'files=@report.docx' \\`,
+    `  -F 'files=@data.xlsx' \\`,
+    `  -F 'async_mode=false'`,
+  ].join("\n");
+  // Tab 2: JSON 调用（支持异步）+ 查询会话 + 下载产物
+  const curlJsonSnippet = [
+    `# 1) 提交任务（async_mode=true 立即返回 202 与 session_id）`,
+    `curl -X POST '${invokeUrl}' \\`,
+    `  -H 'Authorization: Bearer ${authKey}' \\`,
     `  -H 'Content-Type: application/json' \\`,
-    `  -H 'Authorization: Bearer ${standbyKey || (project.standby_api_key_prefix ? `${project.standby_api_key_prefix}...` : "<YOUR_STANDBY_KEY>")}' \\`,
-    `  -d '{"input":"请检查最近的服务状态并给出建议"}'`,
+    `  -d '{`,
+    `    "input": "请分析附件并输出 Markdown 报告",`,
+    `    "files": [{"filename": "report.docx", "content_base64": "<BASE64>", "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}],`,
+    `    "async_mode": true`,
+    `  }'`,
+    ``,
+    `# 2) 轮询会话状态：queued / running -> completed / failed`,
+    `curl '${apiBase}/sessions/{session_id}' \\`,
+    `  -H 'Authorization: Bearer ${authKey}'`,
+    ``,
+    `# 3) 下载 Agent 产物附件（Content-Disposition: attachment）`,
+    `curl -OJ '${apiBase}/sessions/{session_id}/artifacts/{filename}' \\`,
+    `  -H 'Authorization: Bearer ${authKey}'`,
+    ``,
+    `# 4) 同会话多轮追问`,
+    `curl -X POST '${apiBase}/sessions/{session_id}/messages' \\`,
+    `  -H 'Authorization: Bearer ${authKey}' \\`,
+    `  -F 'input=基于上面的结论再补充风险清单' \\`,
+    `  -F 'files=@extra.pdf'`,
   ].join("\n");
 
   return (
@@ -844,60 +1485,148 @@ export function ProjectWizard({
               )}
             </div>
 
-            {/* cURL 示例 */}
+            {/* API 端点与调用示例 */}
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <Label className="text-xs font-semibold">
-                  {isZh ? "cURL 调用示例" : "cURL Example"}
-                </Label>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 px-2"
-                  onClick={() => void handleCopy("curl", curlSnippet)}
-                >
-                  {copiedField === "curl" ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-600" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  {copiedField === "curl"
-                    ? isZh
-                      ? "已复制"
-                      : "Copied"
-                    : isZh
-                      ? "复制"
-                      : "Copy"}
-                </Button>
-              </div>
-              <pre className="overflow-x-auto rounded-md border border-border bg-slate-900 px-3 py-2.5 font-mono text-[11px] leading-relaxed text-slate-100">
-                {curlSnippet}
-              </pre>
+              <Label className="flex items-center gap-1.5 text-xs font-semibold">
+                <Terminal className="h-3.5 w-3.5 text-primary" />
+                {isZh ? "API 端点与调用示例" : "API Endpoints & Examples"}
+              </Label>
+              <Tabs defaultValue="multipart" className="w-full">
+                <TabsList className="h-auto flex-wrap justify-start gap-1 bg-slate-100 p-1">
+                  <TabsTrigger
+                    value="multipart"
+                    className="h-6 px-2.5 text-[11px] font-semibold"
+                  >
+                    {isZh ? "发送文字 + 文件（multipart/form-data）" : "Text + Files (multipart/form-data)"}
+                  </TabsTrigger>
+                  <TabsTrigger value="json" className="h-6 px-2.5 text-[11px] font-semibold">
+                    {isZh ? "JSON 调用（支持异步）" : "JSON + Async"}
+                  </TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="multipart" className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      {isZh
+                        ? "一次请求发送指令文字与多个附件，同步返回 Agent 文字输出与产物列表。"
+                        : "Send text + multiple files in one request; returns agent text output and artifacts."}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 shrink-0 px-2"
+                      onClick={() => void handleCopy("curl-multipart", curlMultipartSnippet)}
+                    >
+                      {copiedField === "curl-multipart" ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedField === "curl-multipart"
+                        ? isZh
+                          ? "已复制"
+                          : "Copied"
+                        : isZh
+                          ? "复制"
+                          : "Copy"}
+                    </Button>
+                  </div>
+                  <pre className="overflow-x-auto rounded-md border border-border bg-slate-900 px-3 py-2.5 font-mono text-[11px] leading-relaxed text-slate-100">
+                    {curlMultipartSnippet}
+                  </pre>
+                </TabsContent>
+
+                <TabsContent value="json" className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      {isZh
+                        ? "支持 JSON + base64 附件与 async_mode 异步会话；异步时轮询会话状态，完成后下载产物。"
+                        : "JSON + base64 files with async_mode; poll session status, then download artifacts."}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 shrink-0 px-2"
+                      onClick={() => void handleCopy("curl-json", curlJsonSnippet)}
+                    >
+                      {copiedField === "curl-json" ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedField === "curl-json"
+                        ? isZh
+                          ? "已复制"
+                          : "Copied"
+                        : isZh
+                          ? "复制"
+                          : "Copy"}
+                    </Button>
+                  </div>
+                  <pre className="overflow-x-auto rounded-md border border-border bg-slate-900 px-3 py-2.5 font-mono text-[11px] leading-relaxed text-slate-100">
+                    {curlJsonSnippet}
+                  </pre>
+                </TabsContent>
+              </Tabs>
             </div>
 
-            {/* 在线试调 */}
-            <div className="space-y-2">
+            {/* 在线试调（支持文字 + 附件上传） */}
+            <div className="space-y-2.5">
               <Label htmlFor="standby-invoke-input" className="text-xs font-semibold">
-                {isZh ? "在线试调（Test Invoke）" : "Test Invoke"}
+                {isZh
+                  ? "在线试调（支持文字 + 附件上传）"
+                  : "Test Invoke (text + file attachments)"}
               </Label>
-              <div className="flex flex-wrap items-start gap-2">
-                <Textarea
-                  id="standby-invoke-input"
-                  rows={2}
-                  value={invokeInput}
-                  onChange={(e) => setInvokeInput(e.target.value)}
-                  placeholder={
-                    isZh
-                      ? "输入要发送给该守候 Agent 的指令，例如：检查订单服务健康状态"
-                      : "Enter the instruction to send to this standby agent"
-                  }
-                  className="min-h-[64px] flex-1 text-xs"
-                />
+              <Textarea
+                id="standby-invoke-input"
+                rows={3}
+                value={invokeInput}
+                onChange={(e) => setInvokeInput(e.target.value)}
+                disabled={invoking}
+                placeholder={
+                  isZh
+                    ? "输入要发送给该守候 Agent 的指令，例如：请分析附件并给出结论与建议"
+                    : "Enter the instruction to send to this standby agent, e.g. analyze the attached files"
+                }
+                className="min-h-[72px] text-xs leading-relaxed"
+              />
+              <FileAttachmentPicker
+                id="standby-invoke-files"
+                files={invokeFiles}
+                onChange={setInvokeFiles}
+                isZh={isZh}
+                disabled={invoking}
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-slate-50 px-3 py-2">
+                <label
+                  htmlFor="standby-async-switch"
+                  className="flex cursor-pointer items-center gap-2 text-[11.5px] text-slate-700"
+                >
+                  <Switch
+                    id="standby-async-switch"
+                    checked={invokeAsync}
+                    disabled={invoking}
+                    onCheckedChange={setInvokeAsync}
+                  />
+                  <span className="font-medium">
+                    {isZh ? "异步会话模式（async_mode）" : "Async session mode (async_mode)"}
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {invokeAsync
+                      ? isZh
+                        ? "提交后立即返回 session_id，自动轮询至完成"
+                        : "Returns session_id immediately; auto-polls until done"
+                      : isZh
+                        ? "同步等待 Agent 执行完成并直接返回结果"
+                        : "Waits synchronously and returns the result"}
+                  </span>
+                </label>
                 <Button
                   type="button"
                   size="sm"
-                  disabled={invoking || !invokeInput.trim()}
+                  disabled={invoking || (!invokeInput.trim() && invokeFiles.length === 0)}
                   onClick={() => void handleTestInvoke()}
                 >
                   {invoking ? <Loader2 className="animate-spin" /> : <Send />}
@@ -906,8 +1635,8 @@ export function ProjectWizard({
                       ? "执行中..."
                       : "Running..."
                     : isZh
-                      ? "发送测试"
-                      : "Send Test"}
+                      ? "发送 / Invoke"
+                      : "Send / Invoke"}
                 </Button>
               </div>
               {invokeError && (
@@ -915,49 +1644,129 @@ export function ProjectWizard({
                   {invokeError}
                 </div>
               )}
-              {invokeResult && (
-                <div className="space-y-2 rounded-md border border-border bg-slate-50 p-3 text-xs">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge
-                      variant={invokeResult.ok ? "success" : "destructive"}
-                      className="text-[10.5px]"
-                    >
-                      {invokeResult.ok
-                        ? isZh
-                          ? "成功"
-                          : "OK"
-                        : isZh
-                          ? "失败"
-                          : "Failed"}
-                    </Badge>
-                    <Badge variant="outline" className="font-mono text-[10px]">
-                      {invokeResult.engine_used}
-                    </Badge>
-                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                      <Clock className="h-3 w-3" />
-                      {invokeResult.duration_ms} ms
-                    </span>
-                  </div>
-                  {invokeResult.summary && (
-                    <div>
-                      <div className="text-[11px] font-semibold text-slate-700">
-                        {isZh ? "摘要" : "Summary"}
-                      </div>
-                      <p className="mt-0.5 leading-relaxed text-slate-600">
-                        {invokeResult.summary}
-                      </p>
-                    </div>
+              {currentSession && (
+                <SessionViewerCard
+                  key={currentSession.session_id}
+                  projectId={project.id}
+                  session={currentSession}
+                  isZh={isZh}
+                  onSessionChange={setCurrentSession}
+                  onRefreshList={() => void refreshRecentSessions()}
+                />
+              )}
+            </div>
+
+            {/* 最近会话与产物 */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Label className="flex items-center gap-1.5 text-xs font-semibold">
+                  <History className="h-3.5 w-3.5 text-primary" />
+                  {isZh ? "最近会话与产物" : "Recent Sessions & Artifacts"}
+                </Label>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-[11px]"
+                  disabled={loadingSessions}
+                  onClick={() => void refreshRecentSessions()}
+                >
+                  {loadingSessions ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RotateCw className="h-3.5 w-3.5" />
                   )}
-                  {invokeResult.output && (
-                    <div>
-                      <div className="text-[11px] font-semibold text-slate-700">
-                        {isZh ? "输出" : "Output"}
-                      </div>
-                      <pre className="mt-0.5 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-white px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-700">
-                        {invokeResult.output}
-                      </pre>
-                    </div>
-                  )}
+                  {isZh ? "刷新" : "Refresh"}
+                </Button>
+              </div>
+              {sessionsError && (
+                <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700">
+                  {sessionsError}
+                </div>
+              )}
+              {!sessionsError && recentSessions.length === 0 ? (
+                <p className="rounded-md border border-dashed border-border px-3 py-3 text-[11.5px] text-muted-foreground">
+                  {loadingSessions
+                    ? isZh
+                      ? "加载会话列表..."
+                      : "Loading sessions..."
+                    : isZh
+                      ? "暂无会话记录。通过上方在线试调或外部 API 调用后，会话与产物会出现在这里。"
+                      : "No sessions yet. Sessions created via Test Invoke or the external API will appear here."}
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {recentSessions.map((s) => {
+                    const selected = currentSession?.session_id === s.session_id;
+                    const loadingThis = loadingSessionId === s.session_id;
+                    const status = (s.status || "").toLowerCase();
+                    const inputFilesCount = s.input_files?.length || 0;
+                    const artifactsCount = s.artifacts?.length || 0;
+                    const previewInput = s.input || s.summary || "";
+                    return (
+                      <button
+                        key={s.session_id}
+                        type="button"
+                        disabled={loadingThis}
+                        onClick={() => void handleOpenSession(s.session_id)}
+                        className={cn(
+                          "w-full rounded-md border px-3 py-2 text-left text-xs transition",
+                          selected
+                            ? "border-emerald-400 bg-emerald-50/60"
+                            : "border-border bg-slate-50 hover:border-slate-300 hover:bg-white",
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {loadingThis ? (
+                            <Loader2 className="h-3 w-3 animate-spin text-emerald-600" />
+                          ) : null}
+                          <span
+                            className="max-w-[180px] truncate font-mono text-[10.5px] text-slate-600"
+                            title={s.session_id}
+                          >
+                            {s.session_id}
+                          </span>
+                          <Badge
+                            variant={statusBadgeVariant(status)}
+                            className="px-1.5 py-0 text-[9.5px] uppercase"
+                          >
+                            {status || "unknown"}
+                          </Badge>
+                          {s.engine_used && (
+                            <Badge variant="outline" className="px-1.5 py-0 font-mono text-[9.5px]">
+                              {s.engine_used}
+                            </Badge>
+                          )}
+                          <span className="ml-auto shrink-0 text-[10.5px] text-muted-foreground">
+                            {formatSessionTime(s.created_at || s.updated_at)}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                          <span className="min-w-0 flex-1 truncate">
+                            {previewInput || (
+                              <span className="text-muted-foreground">
+                                {isZh ? "（无输入文字）" : "(no input text)"}
+                              </span>
+                            )}
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-muted-foreground">
+                            <Paperclip className="h-3 w-3" />
+                            {inputFilesCount}
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-emerald-700">
+                            <Download className="h-3 w-3" />
+                            {artifactsCount}
+                          </span>
+                          {typeof s.duration_ms === "number" && (
+                            <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-muted-foreground">
+                              <Clock className="h-3 w-3" />
+                              {s.duration_ms} ms
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
