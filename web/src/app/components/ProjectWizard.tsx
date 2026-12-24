@@ -84,7 +84,10 @@ export function ProjectWizard({
   const { locale } = useI18n();
   const isZh = locale === "zh";
 
+  const [name, setName] = useState(project.name || "");
   const [goal, setGoal] = useState(project.goal || "");
+  const [savingBasic, setSavingBasic] = useState(false);
+  const [basicNotice, setBasicNotice] = useState<string | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [plan, setPlan] = useState<ProjectPlan | null>(project.plan);
   const [notification, setNotification] = useState<NotificationConfig>(project.notification);
@@ -130,7 +133,9 @@ export function ProjectWizard({
       skipSyncKeyRef.current = null;
       return;
     }
+    setName(project.name || "");
     setGoal(project.goal || "");
+    setBasicNotice(null);
     const nextAnswers: Record<string, string> = {};
     for (const q of project.intake_questions) {
       const existing = project.intake_answers?.[q.key];
@@ -179,6 +184,41 @@ export function ProjectWizard({
       }, 1800);
     } catch {
       // 剪贴板不可用时忽略
+    }
+  };
+
+  const handleSaveBasicInfo = async () => {
+    const trimmedName = name.trim();
+    if (!trimmedName || savingBasic) return;
+    setSavingBasic(true);
+    setErrorMsg(null);
+    setBasicNotice(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: trimmedName,
+          goal: goal.trim(),
+          execution_mode: executionMode,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const updated: ProjectRecord = data.project;
+      skipSyncKeyRef.current = `${updated.id}:${updated.updated_at}`;
+      setName(updated.name || trimmedName);
+      setGoal(updated.goal || "");
+      onProjectUpdated(updated, false);
+      setBasicNotice(
+        isZh
+          ? "基本信息与 Agent 核心指令已保存，立即生效。"
+          : "Basic info & Agent soul instructions saved.",
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingBasic(false);
     }
   };
 
@@ -462,82 +502,165 @@ export function ProjectWizard({
 
   return (
     <div className="mx-auto max-w-4xl space-y-4 pb-6">
-      {/* 基本信息：巡查 / 守候 模式切换 */}
+      {/* 基本信息：Agent 灵魂（名称、核心目标/指令、运行模式），巡查与守候模式均必填可编辑 */}
       <Card>
-        <CardContent className="space-y-3 p-5">
-          <div>
-            <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-foreground">
-              {isZh ? "基本信息" : "Basic Info"}
-              <Badge
-                variant="outline"
-                className={
-                  isStandby
-                    ? "gap-1 border-emerald-200 bg-emerald-50 text-[10.5px] font-semibold text-emerald-700"
-                    : "gap-1 border-blue-200 bg-blue-50 text-[10.5px] font-semibold text-blue-700"
-                }
-              >
-                {isStandby ? (
-                  <Webhook className="h-3 w-3" />
-                ) : (
-                  <Radio className="h-3 w-3" />
-                )}
-                {isStandby ? (isZh ? "守候" : "Standby") : isZh ? "巡查" : "Patrol"}
-              </Badge>
-            </div>
-            <p className="mt-0.5 text-[11.5px] text-muted-foreground">
-              {isZh
-                ? "选择项目的运行模式：巡查模式按设定行程定时主动值守，守候模式分配专属 API 端点与调用 Key，由外部按需触发。"
-                : "Choose how this project runs: Patrol executes on a schedule; Standby exposes a dedicated API endpoint + key that is triggered on demand."}
-            </p>
-          </div>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup">
-            {(
-              [
-                {
-                  value: "patrol" as const,
-                  icon: Radio,
-                  title: isZh ? "巡查（Patrol）" : "Patrol",
-                  desc: isZh ? "定时主动值守与告警" : "Scheduled checks and alerts",
-                  activeClass: "border-blue-500 bg-blue-50 text-blue-700",
-                },
-                {
-                  value: "standby" as const,
-                  icon: Webhook,
-                  title: isZh ? "守候（Standby）" : "Standby",
-                  desc: isZh
-                    ? "分配专属 API 端点与调用 Key，按需触发"
-                    : "Dedicated API endpoint + key, triggered on demand",
-                  activeClass: "border-emerald-500 bg-emerald-50 text-emerald-700",
-                },
-              ]
-            ).map((opt) => {
-              const Icon = opt.icon;
-              const active = executionMode === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  disabled={savingMode}
-                  onClick={() => void handleChangeExecutionMode(opt.value)}
-                  className={cn(
-                    "flex items-start gap-2 rounded-md border px-3 py-2.5 text-left text-sm transition disabled:opacity-60",
-                    active
-                      ? opt.activeClass
-                      : "border-border bg-white text-slate-600 hover:border-slate-300",
-                  )}
+        <CardContent className="space-y-4 p-5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-foreground">
+                {isZh ? "基本信息（Agent 灵魂）" : "Basic Info (Agent Soul)"}
+                <Badge
+                  variant="outline"
+                  className={
+                    isStandby
+                      ? "gap-1 border-emerald-200 bg-emerald-50 text-[10.5px] font-semibold text-emerald-700"
+                      : "gap-1 border-blue-200 bg-blue-50 text-[10.5px] font-semibold text-blue-700"
+                  }
                 >
-                  <Icon className="mt-0.5 h-4 w-4 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold">{opt.title}</div>
-                    <div className="mt-0.5 text-[11px] leading-snug opacity-80">
-                      {opt.desc}
+                  {isStandby ? (
+                    <Webhook className="h-3 w-3" />
+                  ) : (
+                    <Radio className="h-3 w-3" />
+                  )}
+                  {isStandby ? (isZh ? "守候" : "Standby") : isZh ? "巡查" : "Patrol"}
+                </Badge>
+              </div>
+              <p className="mt-0.5 text-[11.5px] text-muted-foreground">
+                {isZh
+                  ? "定义这个 Agent 的身份、职责、判断标准与输出要求——无论是定时巡查还是外部 API 守候调用，都会以这里作为核心指令。"
+                  : "Define this Agent's identity, responsibilities, criteria, and output style—used as core instructions for both Patrol and Standby API invocations."}
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={savingBasic || !name.trim()}
+              onClick={() => void handleSaveBasicInfo()}
+              className="h-7 px-3 text-xs"
+            >
+              {savingBasic ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5" />
+              )}
+              {savingBasic
+                ? isZh
+                  ? "保存中..."
+                  : "Saving..."
+                : isZh
+                  ? "保存基本信息"
+                  : "Save Basic Info"}
+            </Button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="basic-project-name" className="text-xs font-semibold">
+                {isZh ? "项目名称" : "Project Name"}
+              </Label>
+              <Input
+                id="basic-project-name"
+                value={name}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setBasicNotice(null);
+                }}
+                placeholder={isZh ? "例如：核心交易系统值守 / 法务合同审查助手" : "e.g. Core API Patrol / Contract Review Agent"}
+                className="h-8 text-xs"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="basic-project-goal" className="text-xs font-semibold">
+                {isZh ? "核心目标与 Agent 灵魂指令" : "Core Goal & Agent Soul Prompt"}
+              </Label>
+              <Textarea
+                id="basic-project-goal"
+                rows={4}
+                value={goal}
+                onChange={(e) => {
+                  setGoal(e.target.value);
+                  setBasicNotice(null);
+                }}
+                placeholder={
+                  isZh
+                    ? "例如：你是一名资深运维/业务审查 Agent。接到任务或巡查数据时，优先查阅已挂载的知识文档与技能插件，按规范输出结构化结论、风险等级与可执行建议。"
+                    : "e.g. You are a senior autonomous Agent. Consult mounted knowledge and plugin skills on demand, and return structured conclusions, risk levels, and actionable recommendations."
+                }
+                className="text-xs leading-relaxed"
+              />
+            </div>
+          </div>
+
+          {basicNotice && (
+            <div className="flex items-center gap-1.5 text-[11.5px] text-emerald-700">
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {basicNotice}
+            </div>
+          )}
+
+          <Separator />
+
+          <div className="space-y-2">
+            <div>
+              <div className="text-xs font-semibold text-foreground">
+                {isZh ? "运行模式" : "Execution Mode"}
+              </div>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                {isZh
+                  ? "巡查模式按设定行程定时主动值守；守候模式分配专属 API 端点与调用 Key，由外部按需触发。"
+                  : "Patrol runs on a schedule; Standby exposes a dedicated API endpoint + key triggered on demand."}
+              </p>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup">
+              {(
+                [
+                  {
+                    value: "patrol" as const,
+                    icon: Radio,
+                    title: isZh ? "巡查（Patrol）" : "Patrol",
+                    desc: isZh ? "定时主动值守与告警" : "Scheduled checks and alerts",
+                    activeClass: "border-blue-500 bg-blue-50 text-blue-700",
+                  },
+                  {
+                    value: "standby" as const,
+                    icon: Webhook,
+                    title: isZh ? "守候（Standby）" : "Standby",
+                    desc: isZh
+                      ? "分配专属 API 端点与调用 Key，按需触发"
+                      : "Dedicated API endpoint + key, triggered on demand",
+                    activeClass: "border-emerald-500 bg-emerald-50 text-emerald-700",
+                  },
+                ]
+              ).map((opt) => {
+                const Icon = opt.icon;
+                const active = executionMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={savingMode}
+                    onClick={() => void handleChangeExecutionMode(opt.value)}
+                    className={cn(
+                      "flex items-start gap-2 rounded-md border px-3 py-2.5 text-left text-sm transition disabled:opacity-60",
+                      active
+                        ? opt.activeClass
+                        : "border-border bg-white text-slate-600 hover:border-slate-300",
+                    )}
+                  >
+                    <Icon className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold">{opt.title}</div>
+                      <div className="mt-0.5 text-[11px] leading-snug opacity-80">
+                        {opt.desc}
+                      </div>
                     </div>
-                  </div>
-                </button>
-              );
-            })}
+                  </button>
+                );
+              })}
+            </div>
           </div>
           {savingMode && (
             <div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
